@@ -1,7 +1,8 @@
 FROM python:3.11-slim
 
+# Cài FFmpeg (ghép hình+tiếng H.264/AAC) + Node.js (JS runtime cho yt-dlp giải thử thách YouTube)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg ca-certificates curl \
+    ffmpeg nodejs ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -11,12 +12,11 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 COPY app.py .
 
-# Tương thích tuyệt đối với user UID 1000 của Hugging Face Spaces
 ENV HOME=/tmp \
     XDG_CACHE_HOME=/tmp/.cache \
     PORT=7860
 
-RUN mkdir -p /tmp/.cache && chmod -R 777 /app /tmp/.cache
+RUN mkdir -p /tmp/.cache /tmp/2kreup_dl && chmod -R 777 /app /tmp/.cache /tmp/2kreup_dl
 
 EXPOSE 7860
 
