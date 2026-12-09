@@ -1,5 +1,5 @@
 """
-2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.7.2)
+2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.7.3)
 Nâng cấp v1.7:
 1. Gỡ bỏ hoàn toàn toàn bộ mã nguồn tải YouTube cho nhẹ RAM/CPU.
    Nếu nhận link YouTube -> trả thẳng thông báo yêu cầu thêm video MP4 từ máy.
@@ -32,7 +32,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-app = FastAPI(title="2kreup Video Server v1.7.2", version="1.7.2")
+app = FastAPI(title="2kreup Video Server v1.7.3", version="1.7.3")
 
 app.add_middleware(
     CORSMiddleware,
@@ -813,8 +813,7 @@ async def _resolve_shopee_short_url(raw_url: str, initial_url: str, initial_html
 def _build_shopee_clean_cdn_candidates(wm_url: str) -> List[Tuple[str, str]]:
     """
     Từ link watermarkVideoUrl của Shopee VOD (VD: .../mms/vn-11110124-6va0n-mqymwd4hi61858.16003551784719386.7729.mp4),
-    tách phần gốc `vn-11110124-6va0n-mqymwd4hi61858` và sinh danh sách các đường dẫn bản GỐC KHÔNG LOGO trên chính CDN Shopee.
-    Trả về list các tuple (tag, candidate_url) theo thứ tự ưu tiên từ sạch & nét nhất trở xuống.
+    tách phần gốc `vn-11110124-6va0n-mqymwd4hi61858` và sinh danh sách các đường dẫn bản KHÔNG LOGO trên chính CDN Shopee.
     """
     u = unescape_url(wm_url)
     if not u.startswith("http"):
@@ -829,7 +828,6 @@ def _build_shopee_clean_cdn_candidates(wm_url: str) -> List[Tuple[str, str]]:
 
     parts = fname.split(".")
     if len(parts) < 3:
-        # Không có hậu tố profile watermark ở giữa -> thử bỏ _wm / -wm nếu có
         clean_base = re.sub(r"(?:_wm|-wm|watermark)$", "", parts[0], flags=re.I)
         if clean_base and clean_base != parts[0]:
             base_prefix = f"{parsed.scheme}://{parsed.netloc}{dir_path}/{clean_base}"
@@ -843,37 +841,130 @@ def _build_shopee_clean_cdn_candidates(wm_url: str) -> List[Tuple[str, str]]:
     base_prefix = f"{parsed.scheme}://{parsed.netloc}{dir_path}/{base_id}"
     wm_norm = _normalize_url_key(u)
 
-    # Thứ tự ưu tiên: bản gốc .mp4 (100% không logo) -> các profile phát sạch chuẩn H.264 trên App Shopee
+    # Bao phủ cả bản phát chuẩn (.default.mp4 — H.264 mở mượt mọi trình duyệt), các profile HD/SD và bản gốc (.mp4)
     profiles = [
-        ("raw_mp4", f"{base_prefix}.mp4"),
+        ("p_default", f"{base_prefix}.default.mp4"),
         ("p_1600008", f"{base_prefix}.1600008.mp4"),
         ("p_1600005", f"{base_prefix}.1600005.mp4"),
         ("p_1600009", f"{base_prefix}.1600009.mp4"),
         ("p_1600010", f"{base_prefix}.1600010.mp4"),
         ("p_1600007", f"{base_prefix}.1600007.mp4"),
         ("p_1600004", f"{base_prefix}.1600004.mp4"),
-        ("p_1600002", f"{base_prefix}.1600002.mp4"),
         ("p_1600325", f"{base_prefix}.1600325.mp4"),
         ("p_1600315", f"{base_prefix}.1600315.mp4"),
+        ("p_1080p", f"{base_prefix}.1080p.mp4"),
+        ("p_720p", f"{base_prefix}.720p.mp4"),
         ("p_ori", f"{base_prefix}.ori.mp4"),
-        ("p_default", f"{base_prefix}.default.mp4"),
+        ("raw_mp4", f"{base_prefix}.mp4"),
     ]
     return [(tag, cand) for tag, cand in profiles if _normalize_url_key(cand) != wm_norm]
 
 
-async def _probe_shopee_clean_variants(wm_url: str, sv_host: str) -> Tuple[Optional[str], str, str]:
+def _ffprobe_remote_mp4_sync(url: str, referer: str) -> Dict[str, Any]:
     """
-    Dò SONG SONG các bản MP4 gốc KHÔNG LOGO trên CDN Shopee bằng GET Range: bytes=0-63 (tốn ~0.5–1.5s, 0 RAM).
-    Chỉ chấp nhận đường dẫn trả mã 200/206, có chữ ký header `ftyp` của file MP4 thật và dung lượng > 20KB.
-    Trả về (clean_url_or_None, best_tag, probe_summary).
+    Kiểm tra codec thật (h264 vs hevc, pix_fmt yuv420p vs 10-bit, độ phân giải) của link MP4 từ xa bằng ffprobe
+    mà KHÔNG cần tải toàn bộ file (chỉ đọc phần header/moov qua HTTP Range trong ~0.5-1.5s).
+    """
+    res: Dict[str, Any] = {
+        "ok": False,
+        "v_codec": "",
+        "v_pix": "",
+        "a_codec": "",
+        "width": 0,
+        "height": 0,
+        "browser_playable": False,
+    }
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-user_agent", IPHONE_UA,
+            "-headers", f"Referer: {referer}\r\n",
+            "-show_entries", "stream=codec_type,codec_name,pix_fmt,width,height",
+            "-of", "json",
+            url,
+        ]
+        pr = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+        info = json.loads(pr.stdout or "{}")
+        streams = info.get("streams") or []
+        for s in streams:
+            ctype = s.get("codec_type")
+            if ctype == "video" and not res["v_codec"]:
+                res["v_codec"] = str(s.get("codec_name") or "").lower()
+                res["v_pix"] = str(s.get("pix_fmt") or "").lower()
+                res["width"] = int(s.get("width") or 0)
+                res["height"] = int(s.get("height") or 0)
+            elif ctype == "audio" and not res["a_codec"]:
+                res["a_codec"] = str(s.get("codec_name") or "").lower()
+
+        v_ok = (res["v_codec"] == "h264") and (not res["v_pix"] or res["v_pix"] in ("yuv420p", "yuvj420p"))
+        a_ok = (not res["a_codec"]) or (res["a_codec"] in ("aac", "mp3"))
+        res["ok"] = bool(res["v_codec"])
+        res["browser_playable"] = bool(v_ok and a_ok)
+    except Exception:
+        pass
+    return res
+
+
+def _transcode_url_to_h264_mp4_sync(url: str, referer: str, plat: str, safe_id: str, title: str, tag: str) -> Optional[Dict[str, Any]]:
+    """
+    Dự phòng cuối khi CDN chỉ có bản HEVC/H.265 10-bit: tải về và chuyển chuẩn sang H.264 yuv420p + AAC (tối đa 720p)
+    để phát đủ cả HÌNH lẫn TIẾNG trên Chrome PC, Safari iPhone và Android.
+    """
+    cleanup_old_tmp_files(600)
+    fid = uuid.uuid4().hex[:14]
+    out_mp4 = os.path.join(TMP_DL_DIR, f"{fid}.mp4")
+    cmd = [
+        "ffmpeg", "-y",
+        "-user_agent", IPHONE_UA,
+        "-headers", f"Referer: {referer}\r\n",
+        "-i", url,
+        "-vf", "scale='min(720,iw)':-2",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart",
+        out_mp4,
+    ]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=36)
+        if os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 15000:
+            file_key = os.path.basename(out_mp4)
+            return {
+                "ok": True,
+                "platform": plat,
+                "title": title,
+                "filename": f"{plat}_{safe_id}.mp4",
+                "localPath": f"/api/file/{file_key}",
+                "videoUrl": f"local://{file_key}",
+                "merged": True,
+                "size": os.path.getsize(out_mp4),
+                "noWatermark": True,
+                "message": f"✅ Đã lấy & chuẩn hóa H.264 Shopee Video KHÔNG LOGO ({tag})!",
+            }
+    except Exception:
+        pass
+    try:
+        if os.path.isfile(out_mp4):
+            os.remove(out_mp4)
+    except Exception:
+        pass
+    return None
+
+
+async def _probe_shopee_clean_variants(wm_url: str, sv_host: str) -> Tuple[Optional[str], str, bool, str]:
+    """
+    Dò SONG SONG các bản MP4 KHÔNG LOGO trên CDN Shopee, sau đó kiểm tra codec thực tế bằng `ffprobe`:
+    - Ưu tiên TUYỆT ĐỐI bản sạch chuẩn H.264 (`yuv420p`) để phát mượt đủ cả HÌNH lẫn TIẾNG trên mọi trình duyệt (tránh lỗi chỉ có tiếng mất hình do HEVC 10-bit trên `raw_mp4`!).
+    - Nếu có nhiều bản H.264 sạch (<= 35 MB) -> chọn bản độ phân giải cao nhất.
+    - Trả về (clean_url_or_None, best_tag, needs_transcode, probe_summary).
     """
     candidates = _build_shopee_clean_cdn_candidates(wm_url)
     if not candidates:
-        return None, "", "no_cands"
+        return None, "", False, "no_cands"
 
+    referer = f"https://{sv_host}/"
     headers = {
         "User-Agent": IPHONE_UA,
-        "Referer": f"https://{sv_host}/",
+        "Referer": referer,
         "Range": "bytes=0-63",
     }
 
@@ -886,7 +977,6 @@ async def _probe_shopee_clean_variants(wm_url: str, sv_host: str) -> Tuple[Optio
                 if "text/html" in ctype or "xml" in ctype or "json" in ctype:
                     return idx, tag, "", 0, f"{tag}:badtype"
 
-                # Tính tổng dung lượng từ Content-Range (bytes 0-63/TOTAL) hoặc Content-Length
                 total_bytes = 0
                 cr = resp.headers.get("content-range") or ""
                 m_cr = re.search(r"/(\d+)$", cr.strip())
@@ -913,34 +1003,71 @@ async def _probe_shopee_clean_variants(wm_url: str, sv_host: str) -> Tuple[Optio
         results = await asyncio.gather(*[_check_one(client, i, tag, cu) for i, (tag, cu) in enumerate(candidates)])
 
     oks = [r for r in results if r[2]]
-    summary = " | ".join(r[4] for r in results if "OK" in r[4]) or " | ".join(r[4] for r in results[:5])
+    summary = " | ".join(r[4] for r in oks) or " | ".join(r[4] for r in results[:5])
     print(f"[SHOPEE CLEAN PROBE] {summary}", flush=True)
     if not oks:
-        return None, "", summary
+        return None, "", False, summary
 
-    # Giữ đúng thứ tự ưu tiên ban đầu (raw_mp4 -> p_1600008 -> p_1600005 -> ...)
-    oks.sort(key=lambda r: r[0])
-    best = oks[0]
-    return best[2], best[1], summary
+    # Kiểm tra codec thực tế (H.264 vs HEVC 10-bit) song song trên tối đa 4 bản OK
+    # (ưu tiên kiểm tra các bản nhẹ/profile trước, raw_mp4 sau)
+    oks.sort(key=lambda r: (r[1] == "raw_mp4", r[0]))
+    to_inspect = oks[:4]
+    probe_infos = await asyncio.gather(*[asyncio.to_thread(_ffprobe_remote_mp4_sync, r[2], referer) for r in to_inspect])
+
+    codec_logs: List[str] = []
+    playable_list: List[Tuple[int, int, str, str, int]] = []  # (score, height, tag, url, total_bytes)
+    non_playable_list: List[Tuple[int, str, str]] = []  # (total_bytes, tag, url)
+
+    for (idx, tag, cand_url, total_bytes, _), pinfo in zip(to_inspect, probe_infos):
+        vc = pinfo["v_codec"] or "?"
+        vp = pinfo["v_pix"] or "?"
+        wh = f"{pinfo['width']}x{pinfo['height']}"
+        kb = total_bytes // 1024
+        codec_logs.append(f"{tag}={vc}/{vp}/{wh}/{kb}KB/{'PLAY' if pinfo['browser_playable'] else 'NEED_FIX'}")
+
+        if pinfo["browser_playable"]:
+            # Ưu tiên H.264 yuv420p dưới 35MB, độ phân giải nét hơn đứng trước
+            sc = 1000 if (total_bytes == 0 or total_bytes <= 35 * 1024 * 1024) else 500
+            sc += min(300, max(pinfo["width"], pinfo["height"]) // 5)
+            playable_list.append((sc, max(pinfo["width"], pinfo["height"]), tag, cand_url, total_bytes))
+        else:
+            non_playable_list.append((total_bytes or 999999999, tag, cand_url))
+
+    print(f"[SHOPEE CODEC] {' | '.join(codec_logs)}", flush=True)
+
+    # 1. Nếu có bất kỳ bản sạch nào chuẩn H.264/AAC mở trực tiếp mượt trên mọi trình duyệt -> chọn ngay!
+    if playable_list:
+        playable_list.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        _, _, best_tag, best_url, _ = playable_list[0]
+        return best_url, best_tag, False, " | ".join(codec_logs)
+
+    # 2. Nếu tất cả bản sạch đều là HEVC/H.265 -> chọn bản dung lượng nhỏ nhất để FFmpeg chuyển sang H.264 nhanh nhất!
+    non_playable_list.sort(key=lambda x: x[0])
+    _, best_tag, best_url = non_playable_list[0]
+    return best_url, best_tag, True, " | ".join(codec_logs)
 
 
 async def extract_shopee_video(raw_url: str, canonical_url: str, prefetched_html: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Tải video từ App & Web Shopee Video v1.7.2 (dứt điểm KHÔNG LOGO Shopee):
-    1. Nếu là link MP4 trực tiếp từ vod.susercontent.com / cvf.shopee -> kiểm tra tách bản sạch nếu đang là link watermark.
-    2. Giải triệt để link nút chia sẻ App (vn.shp.ee / shp.ee / s.shopee.vn / universal-link) -> sv.shopee.vn/share-video/...
-    3. Phân tích HTML/JSON (__NEXT_DATA__, __INITIAL_STATE__, LD+JSON) tìm luồng sạch trực tiếp.
-    4. Khi trang chỉ cấp `watermarkVideoUrl` (VD: *.1600355...mp4) -> dò SONG SONG bản gốc KHÔNG LOGO trên chính CDN Shopee
-       (`{base}.mp4`, `{base}.1600008.mp4`, `{base}.1600005.mp4`, ...) và xác thực chữ ký MP4 (`ftyp`) trong ~1 giây!
-    5. Nếu bản gốc có codec HEVC/H.265 hoặc HLS `.m3u8` -> chuẩn hóa H.264/AAC bằng FFmpeg để mở mượt trên mọi điện thoại.
+    Tải video từ App & Web Shopee Video v1.7.3 (KHÔNG LOGO + ĐẢM BẢO ĐỦ HÌNH & TIẾNG H.264/AAC):
+    1. Giải link nút chia sẻ App (vn.shp.ee / shp.ee / s.shopee.vn / universal-link) -> sv.shopee.vn/share-video/...
+    2. Phân tích HTML/JSON lấy link video & tiêu đề.
+    3. Dò SONG SONG bản gốc KHÔNG LOGO trên CDN Shopee và kiểm tra codec bằng `ffprobe`:
+       - Tự động ưu tiên bản sạch chuẩn H.264 `yuv420p` (như `.default.mp4` hoặc profile HD H.264) thay vì trả thẳng `raw_mp4` HEVC 10-bit gây lỗi "có tiếng không có hình"!
+       - Nếu CDN chỉ có bản sạch dạng HEVC -> tự động chuyển chuẩn sang H.264/AAC qua FFmpeg trước khi gửi về web.
     """
     diags: List[str] = []
     cur_url = canonical_url or raw_url
     low_u = cur_url.lower()
 
     if ("vod.susercontent.com" in low_u or "cvf.shopee." in low_u) and ".mp4" in low_u:
-        clean_direct, clean_tag, _ = await _probe_shopee_clean_variants(cur_url, "sv.shopee.vn")
+        clean_direct, clean_tag, needs_tc, _ = await _probe_shopee_clean_variants(cur_url, "sv.shopee.vn")
         chosen_u = clean_direct or cur_url
+        if needs_tc:
+            async with MERGE_SEMAPHORE:
+                res_tc = await asyncio.to_thread(_transcode_url_to_h264_mp4_sync, chosen_u, "https://sv.shopee.vn/", "shopee", str(int(time.time())), f"shopee_{int(time.time())}", clean_tag or "CDN")
+            if res_tc:
+                return res_tc, f"direct_cdn_tc:{clean_tag}"
         return {
             "ok": True,
             "platform": "shopee",
@@ -962,7 +1089,13 @@ async def extract_shopee_video(raw_url: str, canonical_url: str, prefetched_html
     sv_host = parsed_cur.netloc if "sv.shopee." in (parsed_cur.netloc or "").lower() else "sv.shopee.vn"
     diags.append(f"sid={safe_id[:8]}")
 
-    async def _finalize_shopee_url(vurl: str, title: str, suspect_wm: bool, tag: str) -> Dict[str, Any]:
+    async def _finalize_shopee_url(vurl: str, title: str, suspect_wm: bool, tag: str, needs_transcode: bool = False) -> Dict[str, Any]:
+        if needs_transcode:
+            async with MERGE_SEMAPHORE:
+                res_tc = await asyncio.to_thread(_transcode_url_to_h264_mp4_sync, vurl, f"https://{sv_host}/", "shopee", safe_id, title, tag)
+            if res_tc and res_tc.get("ok"):
+                return res_tc
+
         if ".m3u8" in vurl.lower():
             async with MERGE_SEMAPHORE:
                 res_m, _ = await asyncio.to_thread(
@@ -1009,7 +1142,7 @@ async def extract_shopee_video(raw_url: str, canonical_url: str, prefetched_html
         if vurl and fallback_wm_result is None:
             fallback_wm_result = (vurl, title, src_tag)
 
-    # Bước 3: Chỉ tải lại trang share-video nếu Bước 2 chưa lấy được gì (tránh lặp 3 lần vô ích!)
+    # Bước 3: Tải trang share-video nếu Bước 2 chưa có kết quả
     fetch_urls = [cur_url]
     if share_id:
         clean_sv = f"https://{sv_host}/share-video/{quote(share_id, safe='=')}"
@@ -1045,16 +1178,15 @@ async def extract_shopee_video(raw_url: str, canonical_url: str, prefetched_html
                 if fallback_wm_result is not None:
                     break
 
-    # Bước 4 (QUAN TRỌNG NHẤT): Đã có `watermarkVideoUrl` -> dò SONG SONG bản gốc KHÔNG LOGO trên CDN Shopee!
+    # Bước 4: Đã có `watermarkVideoUrl` -> dò SONG SONG bản gốc KHÔNG LOGO + kiểm tra codec H.264 bằng ffprobe!
     if fallback_wm_result is not None:
         wm_vurl, title, src_tag = fallback_wm_result
-        clean_cdn_url, clean_tag, probe_summary = await _probe_shopee_clean_variants(wm_vurl, sv_host)
+        clean_cdn_url, clean_tag, needs_tc, probe_summary = await _probe_shopee_clean_variants(wm_vurl, sv_host)
         diags.append(f"probe={clean_tag or 'none'}")
         if clean_cdn_url:
-            print(f"[SHOPEE OK CLEAN CDN] {clean_tag} | {' | '.join(diags)}", flush=True)
-            return await _finalize_shopee_url(clean_cdn_url, title, False, f"CDN:{clean_tag}"), " | ".join(diags)
+            print(f"[SHOPEE OK CLEAN CDN] {clean_tag} (tc={needs_tc}) | {' | '.join(diags)}", flush=True)
+            return await _finalize_shopee_url(clean_cdn_url, title, False, f"CDN:{clean_tag}", needs_transcode=needs_tc), " | ".join(diags)
 
-        # Nếu không có profile sạch nào tồn tại trên CDN -> trả bản dự phòng thay vì báo lỗi trắng tay
         print(f"[SHOPEE OK FALLBACK] {src_tag} | {' | '.join(diags)} | {probe_summary[:120]}", flush=True)
         return await _finalize_shopee_url(wm_vurl, title, True, src_tag), " | ".join(diags)
 
@@ -1720,7 +1852,7 @@ async def health():
     return {
         "ok": True,
         "service": "2kreup-dl-server",
-        "version": "1.7.2",
+        "version": "1.7.3",
         "supported": ["shopee", "douyin", "tiktok", "facebook", "instagram"],
         "ytdlp_version": getattr(getattr(yt_dlp, "version", None), "__version__", "?"),
         "dy_custom_cookie": bool(os.environ.get("DY_COOKIES_B64", "").strip()),
