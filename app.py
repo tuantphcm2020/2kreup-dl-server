@@ -1,5 +1,5 @@
 """
-2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.7.1)
+2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.7.2)
 Nâng cấp v1.7:
 1. Gỡ bỏ hoàn toàn toàn bộ mã nguồn tải YouTube cho nhẹ RAM/CPU.
    Nếu nhận link YouTube -> trả thẳng thông báo yêu cầu thêm video MP4 từ máy.
@@ -32,7 +32,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-app = FastAPI(title="2kreup Video Server v1.7.1", version="1.7.1")
+app = FastAPI(title="2kreup Video Server v1.7.2", version="1.7.2")
 
 app.add_middleware(
     CORSMiddleware,
@@ -457,9 +457,22 @@ def _collect_shopee_candidates_from_obj(
     wm_url_keys: Set[str],
     key_hint: str = "",
     parent_is_wm: bool = False,
+    video_debug_out: Optional[List[str]] = None,
 ) -> None:
     if isinstance(obj, dict):
-        # Kiểm tra xem bản thân object hiện tại có cờ đánh dấu là bản watermark không
+        # Ghi nhận cấu trúc khóa của object `video` (chỉ 1 lần) để chẩn đoán chính xác nếu Shopee đổi trường
+        if video_debug_out is not None and not video_debug_out and key_hint == "video":
+            kv_preview = []
+            for dk, dv in list(obj.items())[:18]:
+                if isinstance(dv, (str, int, float, bool)) or dv is None:
+                    kv_preview.append(f"{dk}={str(dv)[:45]}")
+                elif isinstance(dv, dict):
+                    kv_preview.append(f"{dk}={{keys:{','.join(list(dv.keys())[:6])}}}")
+                elif isinstance(dv, list):
+                    kv_preview.append(f"{dk}=[len:{len(dv)}]")
+            if kv_preview:
+                video_debug_out.append(" | ".join(kv_preview))
+
         obj_wm = parent_is_wm
         for fk in ("isWatermark", "is_watermark", "hasWatermark", "has_watermark", "watermark", "withWatermark", "with_watermark"):
             val = obj.get(fk)
@@ -475,6 +488,8 @@ def _collect_shopee_candidates_from_obj(
             full_hint = f"{key_hint}.{kl}" if key_hint else kl
             if isinstance(v, str):
                 vs = v.strip()
+                if vs.startswith("//"):
+                    vs = "https:" + vs
                 if vs.startswith("http"):
                     sc = _score_shopee_candidate(vs, kl, source_kind="json")
                     if sc > -500:
@@ -483,24 +498,34 @@ def _collect_shopee_candidates_from_obj(
                         if is_wm:
                             wm_url_keys.add(_normalize_url_key(u_clean))
                         out_urls.append((sc, u_clean, is_wm, f"json:{full_hint[-40:]}"))
+                elif (vs.startswith("{") or vs.startswith("[")) and len(vs) < 40000 and any(kw in vs.lower() for kw in ("susercontent", ".mp4", ".m3u8", "playurl", "videourl")):
+                    try:
+                        nested = json.loads(vs)
+                        _collect_shopee_candidates_from_obj(nested, out_urls, out_titles, wm_url_keys, kl, parent_is_wm=obj_wm, video_debug_out=video_debug_out)
+                    except Exception:
+                        pass
                 elif kl in ("caption", "desc", "description", "title", "video_caption", "video_title", "content") and 3 <= len(vs) <= 300:
                     if not vs.startswith("http"):
                         out_titles.append(vs)
             elif isinstance(v, (dict, list)):
                 child_wm = obj_wm or _is_shopee_wm_key(kl)
-                _collect_shopee_candidates_from_obj(v, out_urls, out_titles, wm_url_keys, kl, parent_is_wm=child_wm)
+                _collect_shopee_candidates_from_obj(v, out_urls, out_titles, wm_url_keys, kl, parent_is_wm=child_wm, video_debug_out=video_debug_out)
     elif isinstance(obj, list):
         for item in obj:
             if isinstance(item, (dict, list)):
-                _collect_shopee_candidates_from_obj(item, out_urls, out_titles, wm_url_keys, key_hint, parent_is_wm=parent_is_wm)
-            elif isinstance(item, str) and item.strip().startswith("http"):
-                u_clean = unescape_url(item.strip())
-                sc = _score_shopee_candidate(u_clean, key_hint, source_kind="json")
-                if sc > -500:
-                    is_wm = parent_is_wm or _is_shopee_wm_key(key_hint) or _is_shopee_watermark_url(u_clean)
-                    if is_wm:
-                        wm_url_keys.add(_normalize_url_key(u_clean))
-                    out_urls.append((sc, u_clean, is_wm, f"json:{key_hint[-35:]}"))
+                _collect_shopee_candidates_from_obj(item, out_urls, out_titles, wm_url_keys, key_hint, parent_is_wm=parent_is_wm, video_debug_out=video_debug_out)
+            elif isinstance(item, str):
+                vs = item.strip()
+                if vs.startswith("//"):
+                    vs = "https:" + vs
+                if vs.startswith("http"):
+                    u_clean = unescape_url(vs)
+                    sc = _score_shopee_candidate(u_clean, key_hint, source_kind="json")
+                    if sc > -500:
+                        is_wm = parent_is_wm or _is_shopee_wm_key(key_hint) or _is_shopee_watermark_url(u_clean)
+                        if is_wm:
+                            wm_url_keys.add(_normalize_url_key(u_clean))
+                        out_urls.append((sc, u_clean, is_wm, f"json:{key_hint[-35:]}"))
 
 
 def _extract_shopee_redirect_from_url_or_html(cur_url: str, html_txt: str) -> str:
@@ -560,13 +585,16 @@ def _parse_shopee_html(html_txt: str, fallback_id: str) -> Tuple[str, str, bool,
     titles: List[str] = []
     wm_url_keys: Set[str] = set()
 
+    video_debug_out: List[str] = []
     # 1. __NEXT_DATA__
     m_next = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>([\s\S]*?)</script>', html_txt, re.I)
     if m_next:
         try:
-            _collect_shopee_candidates_from_obj(json.loads(m_next.group(1)), candidates, titles, wm_url_keys)
+            _collect_shopee_candidates_from_obj(json.loads(m_next.group(1)), candidates, titles, wm_url_keys, video_debug_out=video_debug_out)
         except Exception:
             pass
+    if video_debug_out:
+        print(f"[SHOPEE VIDEO OBJ] {video_debug_out[0][:400]}", flush=True)
 
     # 2. window.__INITIAL_STATE__ / window.__PRELOADED_STATE__ / window.__DATA__
     for marker in (r"window\.__INITIAL_STATE__\s*=\s*\{", r"window\.__PRELOADED_STATE__\s*=\s*\{", r"window\.__DATA__\s*=\s*\{"):
@@ -782,32 +810,149 @@ async def _resolve_shopee_short_url(raw_url: str, initial_url: str, initial_html
     return cur_url, cur_html, ",".join(hop_notes) or "unresolved"
 
 
+def _build_shopee_clean_cdn_candidates(wm_url: str) -> List[Tuple[str, str]]:
+    """
+    Từ link watermarkVideoUrl của Shopee VOD (VD: .../mms/vn-11110124-6va0n-mqymwd4hi61858.16003551784719386.7729.mp4),
+    tách phần gốc `vn-11110124-6va0n-mqymwd4hi61858` và sinh danh sách các đường dẫn bản GỐC KHÔNG LOGO trên chính CDN Shopee.
+    Trả về list các tuple (tag, candidate_url) theo thứ tự ưu tiên từ sạch & nét nhất trở xuống.
+    """
+    u = unescape_url(wm_url)
+    if not u.startswith("http"):
+        return []
+    parsed = urlparse(u)
+    path = parsed.path or ""
+    if "/" not in path:
+        return []
+    dir_path, fname = path.rsplit("/", 1)
+    if not fname.lower().endswith(".mp4"):
+        return []
+
+    parts = fname.split(".")
+    if len(parts) < 3:
+        # Không có hậu tố profile watermark ở giữa -> thử bỏ _wm / -wm nếu có
+        clean_base = re.sub(r"(?:_wm|-wm|watermark)$", "", parts[0], flags=re.I)
+        if clean_base and clean_base != parts[0]:
+            base_prefix = f"{parsed.scheme}://{parsed.netloc}{dir_path}/{clean_base}"
+            return [("strip_wm", f"{base_prefix}.mp4")]
+        return []
+
+    base_id = parts[0]
+    if len(base_id) < 10:
+        return []
+
+    base_prefix = f"{parsed.scheme}://{parsed.netloc}{dir_path}/{base_id}"
+    wm_norm = _normalize_url_key(u)
+
+    # Thứ tự ưu tiên: bản gốc .mp4 (100% không logo) -> các profile phát sạch chuẩn H.264 trên App Shopee
+    profiles = [
+        ("raw_mp4", f"{base_prefix}.mp4"),
+        ("p_1600008", f"{base_prefix}.1600008.mp4"),
+        ("p_1600005", f"{base_prefix}.1600005.mp4"),
+        ("p_1600009", f"{base_prefix}.1600009.mp4"),
+        ("p_1600010", f"{base_prefix}.1600010.mp4"),
+        ("p_1600007", f"{base_prefix}.1600007.mp4"),
+        ("p_1600004", f"{base_prefix}.1600004.mp4"),
+        ("p_1600002", f"{base_prefix}.1600002.mp4"),
+        ("p_1600325", f"{base_prefix}.1600325.mp4"),
+        ("p_1600315", f"{base_prefix}.1600315.mp4"),
+        ("p_ori", f"{base_prefix}.ori.mp4"),
+        ("p_default", f"{base_prefix}.default.mp4"),
+    ]
+    return [(tag, cand) for tag, cand in profiles if _normalize_url_key(cand) != wm_norm]
+
+
+async def _probe_shopee_clean_variants(wm_url: str, sv_host: str) -> Tuple[Optional[str], str, str]:
+    """
+    Dò SONG SONG các bản MP4 gốc KHÔNG LOGO trên CDN Shopee bằng GET Range: bytes=0-63 (tốn ~0.5–1.5s, 0 RAM).
+    Chỉ chấp nhận đường dẫn trả mã 200/206, có chữ ký header `ftyp` của file MP4 thật và dung lượng > 20KB.
+    Trả về (clean_url_or_None, best_tag, probe_summary).
+    """
+    candidates = _build_shopee_clean_cdn_candidates(wm_url)
+    if not candidates:
+        return None, "", "no_cands"
+
+    headers = {
+        "User-Agent": IPHONE_UA,
+        "Referer": f"https://{sv_host}/",
+        "Range": "bytes=0-63",
+    }
+
+    async def _check_one(client: httpx.AsyncClient, idx: int, tag: str, cand_url: str) -> Tuple[int, str, str, int, str]:
+        try:
+            async with client.stream("GET", cand_url, headers=headers) as resp:
+                if resp.status_code not in (200, 206):
+                    return idx, tag, "", 0, f"{tag}:{resp.status_code}"
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "text/html" in ctype or "xml" in ctype or "json" in ctype:
+                    return idx, tag, "", 0, f"{tag}:badtype"
+
+                # Tính tổng dung lượng từ Content-Range (bytes 0-63/TOTAL) hoặc Content-Length
+                total_bytes = 0
+                cr = resp.headers.get("content-range") or ""
+                m_cr = re.search(r"/(\d+)$", cr.strip())
+                if m_cr:
+                    total_bytes = int(m_cr.group(1))
+                elif resp.headers.get("content-length") and resp.headers["content-length"].isdigit():
+                    total_bytes = int(resp.headers["content-length"])
+
+                head_bytes = b""
+                async for chunk in resp.aiter_bytes(chunk_size=128):
+                    head_bytes += chunk
+                    if len(head_bytes) >= 64:
+                        break
+
+                if b"ftyp" not in head_bytes[:32]:
+                    return idx, tag, "", 0, f"{tag}:no_ftyp"
+                if total_bytes and total_bytes < 20000:
+                    return idx, tag, "", 0, f"{tag}:tiny"
+                return idx, tag, cand_url, total_bytes, f"{tag}:OK({total_bytes // 1024}KB)"
+        except Exception:
+            return idx, tag, "", 0, f"{tag}:err"
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=5.0) as client:
+        results = await asyncio.gather(*[_check_one(client, i, tag, cu) for i, (tag, cu) in enumerate(candidates)])
+
+    oks = [r for r in results if r[2]]
+    summary = " | ".join(r[4] for r in results if "OK" in r[4]) or " | ".join(r[4] for r in results[:5])
+    print(f"[SHOPEE CLEAN PROBE] {summary}", flush=True)
+    if not oks:
+        return None, "", summary
+
+    # Giữ đúng thứ tự ưu tiên ban đầu (raw_mp4 -> p_1600008 -> p_1600005 -> ...)
+    oks.sort(key=lambda r: r[0])
+    best = oks[0]
+    return best[2], best[1], summary
+
+
 async def extract_shopee_video(raw_url: str, canonical_url: str, prefetched_html: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Tải video từ App & Web Shopee Video (ưu tiên 100% bản KHÔNG LOGO Shopee):
-    1. Nếu là link MP4 trực tiếp từ vod.susercontent.com / cvf.shopee -> dùng ngay.
+    Tải video từ App & Web Shopee Video v1.7.2 (dứt điểm KHÔNG LOGO Shopee):
+    1. Nếu là link MP4 trực tiếp từ vod.susercontent.com / cvf.shopee -> kiểm tra tách bản sạch nếu đang là link watermark.
     2. Giải triệt để link nút chia sẻ App (vn.shp.ee / shp.ee / s.shopee.vn / universal-link) -> sv.shopee.vn/share-video/...
-    3. Phân tích HTML/JSON (__NEXT_DATA__, __INITIAL_STATE__, LD+JSON) với danh sách đen watermarkUrl & hạ ưu tiên og:video.
-    4. Nếu HTML chỉ ra og:video/watermark hoặc chưa có video -> gọi thêm các API H5 của sv.shopee để lấy luồng gốc sạch không logo.
-    5. Nếu luồng sạch là HLS (.m3u8) -> tự động ghép MP4 H.264/AAC bằng FFmpeg để mở mượt trên mọi điện thoại.
+    3. Phân tích HTML/JSON (__NEXT_DATA__, __INITIAL_STATE__, LD+JSON) tìm luồng sạch trực tiếp.
+    4. Khi trang chỉ cấp `watermarkVideoUrl` (VD: *.1600355...mp4) -> dò SONG SONG bản gốc KHÔNG LOGO trên chính CDN Shopee
+       (`{base}.mp4`, `{base}.1600008.mp4`, `{base}.1600005.mp4`, ...) và xác thực chữ ký MP4 (`ftyp`) trong ~1 giây!
+    5. Nếu bản gốc có codec HEVC/H.265 hoặc HLS `.m3u8` -> chuẩn hóa H.264/AAC bằng FFmpeg để mở mượt trên mọi điện thoại.
     """
     diags: List[str] = []
     cur_url = canonical_url or raw_url
     low_u = cur_url.lower()
 
     if ("vod.susercontent.com" in low_u or "cvf.shopee." in low_u) and ".mp4" in low_u:
+        clean_direct, clean_tag, _ = await _probe_shopee_clean_variants(cur_url, "sv.shopee.vn")
+        chosen_u = clean_direct or cur_url
         return {
             "ok": True,
             "platform": "shopee",
             "title": f"shopee_{int(time.time())}",
             "filename": f"shopee_{int(time.time())}.mp4",
-            "videoUrl": cur_url,
+            "videoUrl": chosen_u,
             "referer": "https://sv.shopee.vn/",
-            "ua": CHROME_UA,
-            "message": "✅ Đã lấy video Shopee Video (không logo)!",
-        }, "direct_cdn"
+            "ua": IPHONE_UA,
+            "message": f"✅ Đã lấy video Shopee Video KHÔNG LOGO ({clean_tag or 'CDN'})!",
+        }, f"direct_cdn:{clean_tag or 'orig'}"
 
-    # Bước 1: Giải triệt để link rút gọn từ App (vn.shp.ee/...) sang sv.shopee.vn/share-video/...
+    # Bước 1: Giải link rút gọn từ App (vn.shp.ee/...) sang sv.shopee.vn/share-video/...
     cur_url, cur_html, resolve_note = await _resolve_shopee_short_url(raw_url, cur_url, prefetched_html)
     diags.append(f"res={resolve_note}")
 
@@ -852,7 +997,6 @@ async def extract_shopee_video(raw_url: str, canonical_url: str, prefetched_html
             ),
         }
 
-    # Lưu bản dự phòng nếu tìm được bản og:video/watermark, nhưng VẪN tiếp tục tìm bản sạch không logo ở tầng sau!
     fallback_wm_result: Optional[Tuple[str, str, str]] = None
 
     # Bước 2: Phân tích HTML đã giải sẵn (nếu có)
@@ -865,96 +1009,56 @@ async def extract_shopee_video(raw_url: str, canonical_url: str, prefetched_html
         if vurl and fallback_wm_result is None:
             fallback_wm_result = (vurl, title, src_tag)
 
-    # Bước 3: Tải trang sv.shopee.vn/share-video/... với cả UA PC Chrome và Mobile iOS/Android
+    # Bước 3: Chỉ tải lại trang share-video nếu Bước 2 chưa lấy được gì (tránh lặp 3 lần vô ích!)
     fetch_urls = [cur_url]
     if share_id:
         clean_sv = f"https://{sv_host}/share-video/{quote(share_id, safe='=')}"
         if clean_sv not in fetch_urls:
             fetch_urls.insert(0, clean_sv)
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=14.0) as client:
-        for idx_u, target_u in enumerate(fetch_urls[:2]):
-            for ua_tag, ua_str in (("ios", IPHONE_UA), ("pc", CHROME_UA), ("and", ANDROID_CHROME_UA)):
-                try:
-                    r = await client.get(
-                        target_u,
-                        headers={
-                            "User-Agent": ua_str,
-                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                            "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
-                            "Referer": f"https://{sv_host}/",
-                        },
-                    )
-                    html_body = r.text or ""
-                    vurl, title, suspect_wm, note, src_tag = _parse_shopee_html(html_body, safe_id)
-                    diags.append(f"h{idx_u}_{ua_tag}={r.status_code}:{note}")
-                    if vurl and not suspect_wm:
-                        print(f"[SHOPEE OK CLEAN] {' | '.join(diags)}", flush=True)
-                        return await _finalize_shopee_url(vurl, title, False, src_tag), " | ".join(diags)
-                    if vurl and fallback_wm_result is None:
-                        fallback_wm_result = (vurl, title, src_tag)
-                    if note == "captcha":
-                        break
-                except Exception as exc:
-                    diags.append(f"h{idx_u}_{ua_tag}=err:{str(exc)[:16]}")
-            if fallback_wm_result is not None:
-                break
-
-        # Bước 4: Gọi trực tiếp các API H5 của sv.shopee để lấy JSON gốc chứa playUrl/videoUrl KHÔNG LOGO
-        if share_id:
-            enc_sid = quote(share_id, safe="")
-            api_endpoints = [
-                f"https://{sv_host}/api/v1/share/h5/get_video_info?share_id={enc_sid}",
-                f"https://{sv_host}/api/v1/share/h5/video_detail?share_id={enc_sid}",
-                f"https://{sv_host}/api/v4/video/get_share_video_info?share_id={enc_sid}",
-                f"https://{sv_host}/api/v1/video/share_info?video_id={enc_sid}",
-            ]
-            for a_idx, ep in enumerate(api_endpoints):
-                try:
-                    ra = await client.get(
-                        ep,
-                        headers={
-                            "User-Agent": IPHONE_UA,
-                            "Accept": "application/json, text/plain, */*",
-                            "Referer": f"https://{sv_host}/share-video/{quote(share_id, safe='=')}",
-                        },
-                        timeout=7.0,
-                    )
-                    if ra.status_code != 200:
-                        diags.append(f"api{a_idx}={ra.status_code}")
-                        continue
+    if fallback_wm_result is None:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=14.0) as client:
+            for idx_u, target_u in enumerate(fetch_urls[:2]):
+                for ua_tag, ua_str in (("ios", IPHONE_UA), ("pc", CHROME_UA)):
                     try:
-                        ja = ra.json()
-                    except Exception:
-                        diags.append(f"api{a_idx}=nonjson")
-                        continue
-                    cands: List[Tuple[int, str, bool, str]] = []
-                    tits: List[str] = []
-                    wm_keys: Set[str] = set()
-                    _collect_shopee_candidates_from_obj(ja, cands, tits, wm_keys)
-                    clean_c = [c for c in cands if (not c[2]) and (_normalize_url_key(c[1]) not in wm_keys)]
-                    if clean_c:
-                        clean_c.sort(key=lambda x: x[0], reverse=True)
-                        _, vurl, _, src_tag = clean_c[0]
-                        title = clean_title(tits[0], f"shopee_{safe_id}") if tits else f"shopee_{safe_id}"
-                        diags.append(f"api{a_idx}=clean")
-                        print(f"[SHOPEE OK CLEAN API] {' | '.join(diags)}", flush=True)
-                        return await _finalize_shopee_url(vurl, title, False, f"API:{src_tag}"), " | ".join(diags)
-                    if cands and fallback_wm_result is None:
-                        cands.sort(key=lambda x: x[0], reverse=True)
-                        title = clean_title(tits[0], f"shopee_{safe_id}") if tits else f"shopee_{safe_id}"
-                        fallback_wm_result = (cands[0][1], title, cands[0][3])
-                    diags.append(f"api{a_idx}=empty")
-                except Exception as exc:
-                    diags.append(f"api{a_idx}=err:{str(exc)[:14]}")
+                        r = await client.get(
+                            target_u,
+                            headers={
+                                "User-Agent": ua_str,
+                                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
+                                "Referer": f"https://{sv_host}/",
+                            },
+                        )
+                        vurl, title, suspect_wm, note, src_tag = _parse_shopee_html(r.text or "", safe_id)
+                        diags.append(f"h{idx_u}_{ua_tag}={r.status_code}:{note}")
+                        if vurl and not suspect_wm:
+                            print(f"[SHOPEE OK CLEAN] {' | '.join(diags)}", flush=True)
+                            return await _finalize_shopee_url(vurl, title, False, src_tag), " | ".join(diags)
+                        if vurl and fallback_wm_result is None:
+                            fallback_wm_result = (vurl, title, src_tag)
+                            break
+                        if note == "captcha":
+                            break
+                    except Exception as exc:
+                        diags.append(f"h{idx_u}_{ua_tag}=err:{str(exc)[:16]}")
+                if fallback_wm_result is not None:
+                    break
 
-    # Bước 5: Nếu có bản dự phòng (og:video / watermark) thì vẫn trả về thay vì báo lỗi trắng tay!
+    # Bước 4 (QUAN TRỌNG NHẤT): Đã có `watermarkVideoUrl` -> dò SONG SONG bản gốc KHÔNG LOGO trên CDN Shopee!
     if fallback_wm_result is not None:
-        vurl, title, src_tag = fallback_wm_result
-        print(f"[SHOPEE OK FALLBACK] {src_tag} | {' | '.join(diags)}", flush=True)
-        return await _finalize_shopee_url(vurl, title, True, src_tag), " | ".join(diags)
+        wm_vurl, title, src_tag = fallback_wm_result
+        clean_cdn_url, clean_tag, probe_summary = await _probe_shopee_clean_variants(wm_vurl, sv_host)
+        diags.append(f"probe={clean_tag or 'none'}")
+        if clean_cdn_url:
+            print(f"[SHOPEE OK CLEAN CDN] {clean_tag} | {' | '.join(diags)}", flush=True)
+            return await _finalize_shopee_url(clean_cdn_url, title, False, f"CDN:{clean_tag}"), " | ".join(diags)
 
-    # Bước 6: Dự phòng cuối qua yt-dlp
+        # Nếu không có profile sạch nào tồn tại trên CDN -> trả bản dự phòng thay vì báo lỗi trắng tay
+        print(f"[SHOPEE OK FALLBACK] {src_tag} | {' | '.join(diags)} | {probe_summary[:120]}", flush=True)
+        return await _finalize_shopee_url(wm_vurl, title, True, src_tag), " | ".join(diags)
+
+    # Bước 5: Dự phòng cuối qua yt-dlp
     async with MERGE_SEMAPHORE:
         res_ydl, err_ydl = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, fetch_urls[0], False, None, 12)
     if res_ydl and res_ydl.get("ok"):
@@ -1616,7 +1720,7 @@ async def health():
     return {
         "ok": True,
         "service": "2kreup-dl-server",
-        "version": "1.7.1",
+        "version": "1.7.2",
         "supported": ["shopee", "douyin", "tiktok", "facebook", "instagram"],
         "ytdlp_version": getattr(getattr(yt_dlp, "version", None), "__version__", "?"),
         "dy_custom_cookie": bool(os.environ.get("DY_COOKIES_B64", "").strip()),
