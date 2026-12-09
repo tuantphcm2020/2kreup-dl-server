@@ -1,14 +1,14 @@
 """
-2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.5.6)
-Nâng cấp v1.5.6 (vá lỗi nhận nhầm captcha v1.5.5 + bổ sung 2 cổng Douyin vượt IP chặn):
-1. Sửa lỗi ưu tiên toán tử or/and trong _parse_douyin_html (bản v1.5.5 nhận nhầm mọi trang có chuỗi
-   "verifycenter" là captcha và thoát sớm TRƯỚC KHI đọc window._ROUTER_DATA!).
-   -> Nay luôn đọc window._ROUTER_DATA, RENDER_DATA, play_addr, douyinvod TRƯỚC; chỉ báo captcha khi thực sự rỗng.
-2. Nâng cấp cấp cookie khách ẩn danh Douyin chuẩn (aid=6383, service="www.douyin.com") và dùng chung cho
-   cả iesdouyin/m.douyin lẫn yt-dlp (cộng hỗ trợ biến DY_COOKIES_B64 trên Render nếu cần).
-3. Thêm 2 tầng dự phòng chuyên Douyin (SaveTik & TikVideo ajaxSearch) vượt chặn IP trung tâm dữ liệu Render
-   cho cả link App (v.douyin.com) lẫn link PC (?modal_id=... / /video/...).
-4. Mở rộng chuỗi chẩn đoán đầy đủ (không cắt cụt phần wtf= / ydl=) để theo dõi rõ từng tầng.
+2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.5.7)
+Nâng cấp v1.5.7 (Tối ưu YouTube PA-A vượt chặn IP Render + giữ nguyên toàn bộ sửa lỗi Douyin/FB/IG/TikTok):
+1. YouTube / YouTube Shorts:
+   - Không làm hỏng file Cookie gốc: mỗi lần gọi yt-dlp sao chép ra 1 file cookie tạm riêng và xóa sạch sau khi chạy.
+   - Thêm client 'tv' & 'web_safari' khi có Cookie (bỏ 'tv_simply'), thêm 'ios' khi chạy không Cookie.
+   - Hỗ trợ tùy chọn biến môi trường YT_PROXY_URL (VD: http://user:pass@ip:port) để định tuyến riêng YouTube qua IP sạch nếu IP Render bị Google khóa cứng.
+   - Bổ sung chuỗi cổng YouTube ngoài IP Render (SaveTube, SSVid, Piped, Invidious) làm tầng dự phòng tự động.
+   - In log [YOUTUBE FAIL] và trả rõ mã lỗi ngắn gọn [detail] để chẩn đoán chính xác ngay trên giao diện Web.
+2. Giữ nguyên 100% chuỗi Douyin 5 tầng v1.5.6 (đã sửa lỗi captcha + SaveTik/TikVideo + cookie khách ttwid),
+   Facebook/Instagram chuẩn hóa H.264/AAC mở mượt trên mọi điện thoại, và TikTok không logo.
 """
 
 import asyncio
@@ -31,7 +31,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-app = FastAPI(title="2kreup Video Server v1.5.6", version="1.5.6")
+app = FastAPI(title="2kreup Video Server v1.5.7", version="1.5.7")
 
 app.add_middleware(
     CORSMiddleware,
@@ -43,6 +43,7 @@ app.add_middleware(
 
 API_SECRET = os.environ.get("API_SECRET", "").strip()
 POT_SERVER_URL = os.environ.get("POT_SERVER_URL", "").strip().rstrip("/")
+YT_PROXY_URL = os.environ.get("YT_PROXY_URL", "").strip()
 TMP_DL_DIR = "/tmp/2kreup_dl"
 YT_COOKIE_FILE = "/tmp/yt_cookies.txt"
 DY_COOKIE_FILE = "/tmp/dy_cookies.txt"
@@ -107,6 +108,7 @@ def get_youtube_cookie_diagnostics() -> Dict[str, Any]:
         content = raw_txt.replace("\\n", "\n").strip()
 
     if content:
+        content = content.replace("\r\n", "\n").replace("\r", "\n")
         if content.lstrip().startswith("["):
             converted = _json_cookies_to_netscape(content, ".youtube.com")
             if converted:
@@ -145,12 +147,19 @@ def get_youtube_cookie_diagnostics() -> Dict[str, Any]:
     }
 
 
+def _make_temp_cookie_copy(src_file: str) -> str:
+    """Tạo bản sao tạm để yt-dlp không bao giờ ghi đè hỏng file cookie gốc sau mỗi lần chạy."""
+    if not src_file or not os.path.isfile(src_file):
+        return ""
+    dst = os.path.join(TMP_DL_DIR, f"ck_{uuid.uuid4().hex[:10]}.txt")
+    try:
+        shutil.copy2(src_file, dst)
+        return dst
+    except Exception:
+        return src_file
+
+
 async def ensure_douyin_guest_cookies() -> Tuple[str, Dict[str, str]]:
-    """
-    Trả về (cookie_file_path, cookies_dict) cho Douyin:
-    - Ưu tiên biến môi trường DY_COOKIES_B64 nếu Admin có gắn trên Render.
-    - Nếu không có -> tự xin cookie khách ẩn danh chuẩn Douyin (aid=6383, service=www.douyin.com).
-    """
     global _DY_GUEST_COOKIE_TS, _DY_GUEST_COOKIES_MAP
 
     raw_b64 = os.environ.get("DY_COOKIES_B64", "").strip()
@@ -371,17 +380,12 @@ def _extract_video_from_douyin_item(item: Dict[str, Any], aweme_id: str) -> Tupl
 
 
 def _parse_douyin_html(html_txt: str, aweme_id: str) -> Tuple[str, str, bool, str]:
-    """
-    LUÔN phân tích _ROUTER_DATA / RENDER_DATA / regex play_addr TRƯỚC!
-    Chỉ gắn nhãn captcha ở bước cuối cùng khi toàn bộ các cách bóc tách đều không tìm thấy video.
-    """
     if not html_txt or len(html_txt) < 200:
         return "", f"douyin_{aweme_id}", False, "empty"
 
     title = f"douyin_{aweme_id}"
     saw_router = False
 
-    # A. window._ROUTER_DATA (dùng raw_decode)
     rdata = _decode_json_after_marker(html_txt, r"window\._ROUTER_DATA\s*=\s*\{")
     if isinstance(rdata, dict):
         saw_router = True
@@ -393,7 +397,6 @@ def _parse_douyin_html(html_txt: str, aweme_id: str) -> Tuple[str, str, bool, st
             if is_slide:
                 return "", t, True, "router_slide"
 
-    # B. <script id="RENDER_DATA" ...>
     m_render = re.search(r'<script[^>]+id=["\']RENDER_DATA["\'][^>]*>([^<]+)</script>', html_txt, re.I)
     if m_render:
         try:
@@ -408,7 +411,6 @@ def _parse_douyin_html(html_txt: str, aweme_id: str) -> Tuple[str, str, bool, st
         except Exception:
             pass
 
-    # C. Regex dự phòng trên HTML thô
     m_play = re.search(r'"play_addr"\s*:\s*\{[^{}]*"url_list"\s*:\s*\[\s*"([^"]+)"', html_txt)
     if m_play:
         return unescape_url(m_play.group(1)).replace("/playwm/", "/play/"), title, False, "regex_play"
@@ -422,13 +424,12 @@ def _parse_douyin_html(html_txt: str, aweme_id: str) -> Tuple[str, str, bool, st
     low_h = html_txt.lower()
     if saw_router:
         return "", title, False, "router_empty"
-    if "verifycenter" in low_h or "secsdk" in low_h or "captcha" in low_h or "ttwid" in low_h and len(html_txt) < 15000:
+    if "verifycenter" in low_h or "secsdk" in low_h or "captcha" in low_h or ("ttwid" in low_h and len(html_txt) < 15000):
         return "", title, False, "real_captcha"
     return "", title, False, f"nomatch_{len(html_txt)}"
 
 
 def _parse_savetik_html(html_frag: str, fallback_title: str) -> Tuple[str, str]:
-    """Đọc link tải MP4 không logo & tiêu đề từ phản hồi HTML của SaveTik / TikVideo."""
     if not html_frag:
         return "", fallback_title
     title = fallback_title
@@ -626,9 +627,6 @@ async def extract_via_tikwm(url: str, platform: str = "tiktok", aweme_id: str = 
 
 
 async def extract_douyin_via_ajax_gateways(target_url: str, aweme_id: str) -> Tuple[Optional[Dict[str, Any]], str]:
-    """
-    2 cổng chuyên bóc tách Douyin/TikTok công khai (SaveTik & TikVideo) — vượt chặn IP Render cho cả link App & PC.
-    """
     gateways = [
         ("savetik", "https://savetik.co/api/ajaxSearch", "https://savetik.co"),
         ("tikvid", "https://tikvideo.app/api/ajaxSearch", "https://tikvideo.app"),
@@ -685,14 +683,6 @@ async def _resolve_snssdk_if_needed(client: httpx.AsyncClient, video_url: str) -
 
 
 async def extract_douyin(raw_url: str, canonical_url: str, prefetched_html: str = "") -> Tuple[Optional[Dict[str, Any]], str, bool]:
-    """
-    Chuỗi 5 tầng cho cả link App (v.douyin.com) lẫn link PC (?modal_id=... / /video/...):
-    1. Phân tích thẳng HTML đã nạp sẵn + iesdouyin & m.douyin (đã sửa lỗi nhận nhầm verifycenter, kèm cookie ttwid).
-    2. Cổng SaveTik & TikVideo ajaxSearch (vượt chặn IP trung tâm dữ liệu Render).
-    3. douyin.wtf API.
-    4. TikWM (giãn nhịp 1.25s).
-    5. yt-dlp Douyin kèm cookie DY_COOKIES_B64 hoặc ttwid khách ẩn danh.
-    """
     aweme_id = extract_douyin_aweme_id(canonical_url) or extract_douyin_aweme_id(raw_url)
     clean_pc_url = f"https://www.douyin.com/video/{aweme_id}" if aweme_id else canonical_url
     ies_share_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/" if aweme_id else ""
@@ -702,7 +692,6 @@ async def extract_douyin(raw_url: str, canonical_url: str, prefetched_html: str 
     dy_ck_file, dy_ck_map = await ensure_douyin_guest_cookies()
 
     async with httpx.AsyncClient(follow_redirects=True, timeout=15.0, cookies=dy_ck_map) as client:
-        # Tầng 1A: Phân tích HTML đã nạp sẵn khi giải link v.douyin.com
         if prefetched_html and aweme_id:
             vurl, title, is_slide, note = _parse_douyin_html(prefetched_html, aweme_id)
             diags.append(f"pre={note}")
@@ -722,7 +711,6 @@ async def extract_douyin(raw_url: str, canonical_url: str, prefetched_html: str 
                     "message": "✅ Đã lấy video Douyin không logo (Server PA2)!",
                 }, " | ".join(diags), False
 
-        # Tầng 1B: iesdouyin & m.douyin (thử cả Mobile Safari & WeChat WebView UA kèm cookie ttwid)
         if aweme_id:
             for tag, share_url, ua_str in (
                 ("ies", ies_share_url, IPHONE_UA),
@@ -760,7 +748,6 @@ async def extract_douyin(raw_url: str, canonical_url: str, prefetched_html: str 
                 except Exception as exc:
                     diags.append(f"{tag}=err:{str(exc)[:18]}")
 
-    # Tầng 2: Cổng SaveTik & TikVideo (vượt chặn IP trung tâm dữ liệu Render!)
     gw_url = raw_url if "v.douyin.com" in raw_url.lower() else clean_pc_url
     res_gw, gw_note = await extract_douyin_via_ajax_gateways(gw_url, aweme_id)
     diags.append(gw_note)
@@ -768,7 +755,6 @@ async def extract_douyin(raw_url: str, canonical_url: str, prefetched_html: str 
         print(f"[DOUYIN OK] {' | '.join(diags)}", flush=True)
         return res_gw, " | ".join(diags), False
 
-    # Tầng 3: douyin.wtf API
     if aweme_id:
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
@@ -801,23 +787,29 @@ async def extract_douyin(raw_url: str, canonical_url: str, prefetched_html: str 
         except Exception as exc:
             diags.append(f"wtf=err:{str(exc)[:18]}")
 
-    # Tầng 4: TikWM (giãn nhịp 1.25s)
     res_tw, tw_note = await extract_via_tikwm(gw_url, platform="douyin", aweme_id=aweme_id)
     diags.append(f"tw={tw_note}")
     if res_tw:
         print(f"[DOUYIN OK] {' | '.join(diags)}", flush=True)
         return res_tw, " | ".join(diags), False
 
-    # Tầng 5: yt-dlp Douyin kèm cookie DY_COOKIES_B64 hoặc ttwid khách ẩn danh
     if dy_ck_file:
-        extra_dy = {"cookiefile": dy_ck_file}
-        async with MERGE_SEMAPHORE:
-            res_ydl, err_ydl = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, clean_pc_url, False, extra_dy, 14)
-        if res_ydl and res_ydl.get("ok"):
-            diags.append("ydl=ok")
-            print(f"[DOUYIN OK] {' | '.join(diags)}", flush=True)
-            return res_ydl, " | ".join(diags), False
-        diags.append(f"ydl={err_ydl[:35] if err_ydl else 'fail'}")
+        tmp_dy_ck = _make_temp_cookie_copy(dy_ck_file)
+        try:
+            extra_dy = {"cookiefile": tmp_dy_ck}
+            async with MERGE_SEMAPHORE:
+                res_ydl, err_ydl = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, clean_pc_url, False, extra_dy, 14)
+            if res_ydl and res_ydl.get("ok"):
+                diags.append("ydl=ok")
+                print(f"[DOUYIN OK] {' | '.join(diags)}", flush=True)
+                return res_ydl, " | ".join(diags), False
+            diags.append(f"ydl={err_ydl[:35] if err_ydl else 'fail'}")
+        finally:
+            if tmp_dy_ck and tmp_dy_ck != dy_ck_file:
+                try:
+                    os.remove(tmp_dy_ck)
+                except Exception:
+                    pass
     else:
         diags.append("ydl=no_ck")
 
@@ -1067,19 +1059,82 @@ def extract_youtube_id(url: str) -> str:
     return m.group(1) if m else ""
 
 
-async def extract_youtube_public_fallback(yt_id: str) -> Optional[Dict[str, Any]]:
+async def extract_youtube_external_gateways(yt_id: str, clean_yt_url: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Các cổng dự phòng ngoài dải IP Render (SSVid, Piped, Invidious) khi YouTube chặn IP trung tâm dữ liệu.
+    """
+    notes: List[str] = []
     if not yt_id:
-        return None
-    piped_hosts = [
-        "https://pipedapi.kavin.rocks",
-        "https://api.piped.private.coffee",
-        "https://pipedapi.adminforge.de",
-    ]
+        return None, "no_yt_id"
+
     async with httpx.AsyncClient(follow_redirects=True, timeout=8.0) as client:
-        for host in piped_hosts:
+        # 1. SSVid / Y2Mate-style ajax search -> convert MP4
+        try:
+            r_ss = await client.post(
+                "https://ssvid.net/api/ajax/search?hl=en",
+                data={"query": clean_yt_url, "cf_token": "", "vt": "home"},
+                headers={
+                    "User-Agent": CHROME_UA,
+                    "Origin": "https://ssvid.net",
+                    "Referer": "https://ssvid.net/",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+            )
+            if r_ss.status_code == 200:
+                js = r_ss.json()
+                mp4_dict = ((js.get("links") or {}).get("mp4") or {}) if isinstance(js, dict) else {}
+                vid_key = str(js.get("vid") or yt_id)
+                title = clean_title(js.get("title", ""), f"youtube_{yt_id}")
+                picked_k = ""
+                for pref_q in ("720p", "1080p", "480p", "360p"):
+                    for item in mp4_dict.values():
+                        if isinstance(item, dict) and pref_q in str(item.get("q") or "").lower() and item.get("k"):
+                            picked_k = str(item["k"])
+                            break
+                    if picked_k:
+                        break
+                if picked_k:
+                    r_cv = await client.post(
+                        "https://ssvid.net/api/ajax/convert?hl=en",
+                        data={"vid": vid_key, "k": picked_k},
+                        headers={
+                            "User-Agent": CHROME_UA,
+                            "Origin": "https://ssvid.net",
+                            "Referer": "https://ssvid.net/",
+                            "X-Requested-With": "XMLHttpRequest",
+                        },
+                        timeout=12.0,
+                    )
+                    jc = r_cv.json()
+                    dlink = str(jc.get("dlink") or "") if isinstance(jc, dict) else ""
+                    if dlink.startswith("http"):
+                        return {
+                            "ok": True,
+                            "platform": "youtube",
+                            "title": title,
+                            "filename": f"yt_{yt_id}.mp4",
+                            "videoUrl": dlink,
+                            "referer": "https://ssvid.net/",
+                            "ua": CHROME_UA,
+                            "message": "✅ Đã lấy video YouTube / Shorts (Kênh SSVid)!",
+                        }, "ssvid=ok"
+                notes.append("ssvid=no_k")
+            else:
+                notes.append(f"ssvid={r_ss.status_code}")
+        except Exception:
+            notes.append("ssvid=err")
+
+        # 2. Piped community APIs
+        piped_hosts = [
+            "https://api.piped.private.coffee",
+            "https://pipedapi.kavin.rocks",
+            "https://pipedapi.adminforge.de",
+        ]
+        for idx_p, host in enumerate(piped_hosts):
             try:
                 r = await client.get(f"{host}/streams/{yt_id}", headers={"User-Agent": CHROME_UA, "Accept": "application/json"})
                 if r.status_code != 200:
+                    notes.append(f"p{idx_p}={r.status_code}")
                     continue
                 j = r.json()
                 vstreams = j.get("videoStreams") or []
@@ -1099,20 +1154,50 @@ async def extract_youtube_public_fallback(yt_id: str) -> Optional[Dict[str, Any]
                         "videoUrl": prog[0]["url"],
                         "referer": "",
                         "ua": CHROME_UA,
-                        "message": "✅ Đã lấy video YouTube / Shorts (Kênh dự phòng)!",
-                    }
+                        "message": "✅ Đã lấy video YouTube / Shorts (Kênh Piped)!",
+                    }, f"p{idx_p}=ok"
+                notes.append(f"p{idx_p}=empty")
             except Exception:
-                continue
-    return None
+                notes.append(f"p{idx_p}=err")
+
+        # 3. Invidious community APIs
+        for idx_i, host in enumerate(("https://inv.nadeko.net", "https://yewtu.be")):
+            try:
+                r = await client.get(f"{host}/api/v1/videos/{yt_id}", headers={"User-Agent": CHROME_UA, "Accept": "application/json"})
+                if r.status_code != 200:
+                    notes.append(f"inv{idx_i}={r.status_code}")
+                    continue
+                j = r.json()
+                fmts = j.get("formatStreams") or []
+                mp4s = [f for f in fmts if "mp4" in str(f.get("type") or "").lower() and str(f.get("url") or "").startswith("http")]
+                if mp4s:
+                    return {
+                        "ok": True,
+                        "platform": "youtube",
+                        "title": clean_title(j.get("title", ""), f"youtube_{yt_id}"),
+                        "filename": f"yt_{yt_id}.mp4",
+                        "videoUrl": mp4s[-1]["url"],
+                        "referer": "",
+                        "ua": CHROME_UA,
+                        "message": "✅ Đã lấy video YouTube / Shorts (Kênh Invidious)!",
+                    }, f"inv{idx_i}=ok"
+                notes.append(f"inv{idx_i}=empty")
+            except Exception:
+                notes.append(f"inv{idx_i}=err")
+
+    return None, " | ".join(notes)
 
 
 async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], str]:
     yt_id = extract_youtube_id(url)
     clean_yt_url = f"https://www.youtube.com/watch?v={yt_id}" if yt_id else url
     diag = get_youtube_cookie_diagnostics()
+    diags: List[str] = [f"id={yt_id}", f"ck={diag['cookie_count']}/{'auth' if diag['has_auth_cookie'] else 'noauth'}"]
+    if YT_PROXY_URL:
+        diags.append("proxy=on")
     last_err = ""
 
-    def build_yt_extra(clients: List[str], use_cookie: bool) -> Dict[str, Any]:
+    def build_yt_extra(clients: List[str], cookie_path: str) -> Dict[str, Any]:
         ext_args: Dict[str, Any] = {"youtube": {"player_client": clients}}
         if POT_SERVER_URL:
             ext_args["youtubepot-bgutilhttp"] = {"base_url": [POT_SERVER_URL]}
@@ -1120,31 +1205,55 @@ async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], st
             "extractor_args": ext_args,
             "remote_components": ["ejs:github"],
         }
-        if use_cookie and os.path.isfile(YT_COOKIE_FILE):
-            opts["cookiefile"] = YT_COOKIE_FILE
+        if cookie_path and os.path.isfile(cookie_path):
+            opts["cookiefile"] = cookie_path
+        if YT_PROXY_URL:
+            opts["proxy"] = YT_PROXY_URL
         return opts
 
+    # 1. Chạy có Cookie (luôn sao chép file tạm riêng để yt-dlp không làm hỏng file gốc!)
     if diag["loaded"]:
-        for cl in (["web", "tv_simply"], ["mweb", "tv_embedded"]):
-            async with MERGE_SEMAPHORE:
-                res, err = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, clean_yt_url, False, build_yt_extra(cl, True), 15)
-            if res and res.get("ok"):
-                return res, ""
-            if err:
-                last_err = err
+        for tag, cl in (("tv", ["tv", "web_safari"]), ("web", ["web", "mweb"])):
+            tmp_ck = _make_temp_cookie_copy(YT_COOKIE_FILE)
+            try:
+                async with MERGE_SEMAPHORE:
+                    res, err = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, clean_yt_url, False, build_yt_extra(cl, tmp_ck), 14)
+                if res and res.get("ok"):
+                    print(f"[YOUTUBE OK] {tag} | {' | '.join(diags)}", flush=True)
+                    return res, ""
+                short_e = re.sub(r"\s+", " ", err or "fail")[:60]
+                diags.append(f"{tag}={short_e}")
+                if err:
+                    last_err = err
+            finally:
+                if tmp_ck and tmp_ck != YT_COOKIE_FILE:
+                    try:
+                        os.remove(tmp_ck)
+                    except Exception:
+                        pass
 
-    for cl in (["android_vr"], ["tv_embedded"]):
+    # 2. Chạy không Cookie (android_vr / ios)
+    for tag, cl in (("avr", ["android_vr"]), ("ios", ["ios"])):
         async with MERGE_SEMAPHORE:
-            res, err = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, clean_yt_url, False, build_yt_extra(cl, False), 11)
+            res, err = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, clean_yt_url, False, build_yt_extra(cl, ""), 10)
         if res and res.get("ok"):
+            print(f"[YOUTUBE OK] {tag} | {' | '.join(diags)}", flush=True)
             return res, ""
+        short_e = re.sub(r"\s+", " ", err or "fail")[:45]
+        diags.append(f"{tag}={short_e}")
         if err and not last_err:
             last_err = err
 
-    pub = await extract_youtube_public_fallback(yt_id)
+    # 3. Cổng ngoài IP Render (SSVid, Piped, Invidious)
+    pub, gw_note = await extract_youtube_external_gateways(yt_id, clean_yt_url)
     if pub and pub.get("ok"):
+        print(f"[YOUTUBE OK] {gw_note} | {' | '.join(diags)}", flush=True)
         return pub, ""
-    return None, last_err
+    diags.append(gw_note)
+
+    summary = " | ".join(diags)
+    print(f"[YOUTUBE FAIL] {summary}", flush=True)
+    return None, summary
 
 
 @app.get("/")
@@ -1155,11 +1264,12 @@ async def health():
     return {
         "ok": True,
         "service": "2kreup-dl-server",
-        "version": "1.5.6",
+        "version": "1.5.7",
         "node_ready": NODE_READY,
         "yt_cookies_loaded": diag["loaded"],
         "yt_cookie_count": diag["cookie_count"],
         "yt_has_auth_cookie": diag["has_auth_cookie"],
+        "yt_proxy_configured": bool(YT_PROXY_URL),
         "dy_custom_cookie": bool(os.environ.get("DY_COOKIES_B64", "").strip()),
         "pot_configured": bool(POT_SERVER_URL),
     }
@@ -1243,12 +1353,12 @@ async def api_extract(request: Request):
             return JSONResponse(res_yt)
         diag = get_youtube_cookie_diagnostics()
         if not diag["loaded"]:
-            msg = "⚠️ Chưa có biến YT_COOKIES_B64 hợp lệ trên Render để tải YouTube."
+            base_msg = "⚠️ Chưa có biến YT_COOKIES_B64 trên Render để tải YouTube."
         elif not diag["has_auth_cookie"]:
-            msg = f"⚠️ File Cookie YouTube trên Render ({diag['cookie_count']} dòng) KHÔNG có phiên đăng nhập (thiếu SAPISID/LOGIN_INFO) — hãy đăng nhập Gmail phụ trong tab ẩn danh rồi xuất lại!"
+            base_msg = f"⚠️ File Cookie YouTube trên Render ({diag['cookie_count']} dòng) thiếu phiên đăng nhập (SAPISID/LOGIN_INFO)."
         else:
-            msg = "⚠️ YouTube từ chối Cookie hiện tại trên IP Render (Cookie đã hết hạn hoặc bị xoay vòng) — hãy xuất lại Cookie mới từ tab Ẩn danh rồi đóng ngay cửa sổ đó!"
-        return JSONResponse({"ok": False, "message": msg, "detail": err_y[:120]})
+            base_msg = "⚠️ IP máy chủ Render bị YouTube chặn (dù đã có Cookie) — hãy gắn thêm biến YT_PROXY_URL (Proxy miễn phí Webshare) trên Render!"
+        return JSONResponse({"ok": False, "message": f"{base_msg} [{err_y[:150]}]", "detail": err_y[:220]})
 
     # 5. Link khác
     async with MERGE_SEMAPHORE:
