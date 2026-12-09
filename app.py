@@ -1,5 +1,5 @@
 """
-2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.5.8)
+2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.5.9)
 Nâng cấp v1.5.7 (Tối ưu YouTube PA-A vượt chặn IP Render + giữ nguyên toàn bộ sửa lỗi Douyin/FB/IG/TikTok):
 1. YouTube / YouTube Shorts:
    - Không làm hỏng file Cookie gốc: mỗi lần gọi yt-dlp sao chép ra 1 file cookie tạm riêng và xóa sạch sau khi chạy.
@@ -31,7 +31,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-app = FastAPI(title="2kreup Video Server v1.5.8", version="1.5.8")
+app = FastAPI(title="2kreup Video Server v1.5.9", version="1.5.9")
 
 app.add_middleware(
     CORSMiddleware,
@@ -1204,10 +1204,11 @@ async def extract_youtube_external_gateways(yt_id: str, clean_yt_url: str) -> Tu
 
 async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Quản lý ngân sách thời gian chặt (< 34 giây) để Cloudflare Worker (52s) KHÔNG BAO GIỜ bị timeout:
-    1. Nếu có Cookie -> chạy 1 lượt yt-dlp gộp client ["tv", "web_safari", "web"] (tối đa 18s).
-    2. Nếu chưa có Cookie hoặc bị chặn -> chạy song song các cổng ngoài IP Render (SSVid/Piped/Invidious, tối đa 8s).
-    3. Cuối cùng nếu còn ngân sách thời gian -> thử nhanh 1 lượt yt-dlp không Cookie ["android_vr"] (tối đa 8s).
+    Tối ưu v1.5.9 cho gói Render miễn phí (0.1 CPU) + Proxy Webshare + Cookie:
+    - Chạy ĐÚNG 1 LƯỢT duy nhất (_download_and_merge_mp4_sync), KHÔNG gọi extract_info 2 lần như bản cũ!
+    - Dùng gói yt-dlp-ejs tích hợp sẵn trong Docker (không tải EJS từ GitHub qua Proxy gây chậm).
+    - Nới thời gian chờ lượt có Cookie lên 38 giây (đủ cho 0.1 CPU + Proxy tải & ghép H.264/AAC) mà vẫn gọn trong hạn 52 giây của Worker.
+    - Ghi nhận tiến độ trực tiếp (stage) để biết chính xác đang ở bước lấy info, đang tải % hay ghép FFmpeg nếu quá giờ.
     """
     t0 = time.monotonic()
     yt_id = extract_youtube_id(url)
@@ -1217,65 +1218,94 @@ async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], st
     if YT_PROXY_URL:
         diags.append("proxy=on")
 
-    def build_yt_extra(clients: List[str], cookie_path: str) -> Dict[str, Any]:
+    def build_yt_extra(clients: List[str], cookie_path: str, stage_box: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         ext_args: Dict[str, Any] = {"youtube": {"player_client": clients}}
         if POT_SERVER_URL:
             ext_args["youtubepot-bgutilhttp"] = {"base_url": [POT_SERVER_URL]}
         opts: Dict[str, Any] = {
             "extractor_args": ext_args,
-            "remote_components": ["ejs:github"],
+            "format": (
+                "bestvideo[ext=mp4][vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/"
+                "best[ext=mp4][vcodec^=avc1][acodec!=none][height<=1080]/"
+                "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
+                "bestvideo[height<=1080]+bestaudio/"
+                "best[ext=mp4][acodec!=none]/best"
+            ),
         }
         if cookie_path and os.path.isfile(cookie_path):
             opts["cookiefile"] = cookie_path
         if YT_PROXY_URL:
             opts["proxy"] = YT_PROXY_URL
+        if stage_box is not None:
+            def _phook(d: Dict[str, Any]) -> None:
+                st = str(d.get("status") or "")
+                if st == "downloading":
+                    pct = str(d.get("_percent_str") or "").strip()
+                    stage_box["stage"] = f"dl:{pct}" if pct else "dl"
+                elif st == "finished":
+                    stage_box["stage"] = "merging"
+            opts["progress_hooks"] = [_phook]
         return opts
 
-    # 1. Chạy 1 lượt yt-dlp có Cookie (sao chép cookie tạm, giới hạn cứng 20s)
+    # 1. Chạy ĐÚNG 1 LƯỢT tải+ghép có Cookie (client tv -> web, giới hạn 38s)
     if diag["loaded"]:
         tmp_ck = _make_temp_cookie_copy(YT_COOKIE_FILE)
+        stage_box = {"stage": "extract_info"}
+        finished_cleanly = False
         try:
             async with MERGE_SEMAPHORE:
                 res, err = await asyncio.wait_for(
-                    asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, clean_yt_url, False, build_yt_extra(["tv", "web_safari", "web"], tmp_ck), 10),
-                    timeout=20.0,
+                    asyncio.to_thread(
+                        _download_and_merge_mp4_sync,
+                        clean_yt_url,
+                        build_yt_extra(["tv", "web"], tmp_ck, stage_box),
+                        15,
+                    ),
+                    timeout=38.0,
                 )
+            finished_cleanly = True
             if res and res.get("ok"):
-                print(f"[YOUTUBE OK] ck | {' | '.join(diags)}", flush=True)
+                print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) ck | {' | '.join(diags)}", flush=True)
                 return res, ""
-            short_e = re.sub(r"\s+", " ", err or "fail")[:65]
+            short_e = re.sub(r"\s+", " ", err or "fail")[:85]
             diags.append(f"ck_err={short_e}")
         except asyncio.TimeoutError:
-            diags.append("ck_err=timeout20s")
+            diags.append(f"ck_err=timeout38s@{stage_box['stage']}")
         finally:
-            if tmp_ck and tmp_ck != YT_COOKIE_FILE:
+            if finished_cleanly and tmp_ck and tmp_ck != YT_COOKIE_FILE:
                 try:
                     os.remove(tmp_ck)
                 except Exception:
                     pass
 
-    # 2. Chạy SONG SONG các cổng ngoài IP Render (SSVid + Piped + Invidious, chỉ mất ~6-8s!)
-    try:
-        pub, gw_note = await asyncio.wait_for(extract_youtube_external_gateways(yt_id, clean_yt_url), timeout=9.0)
-        if pub and pub.get("ok"):
-            print(f"[YOUTUBE OK] {gw_note} | {' | '.join(diags)}", flush=True)
-            return pub, ""
-        diags.append(gw_note)
-    except asyncio.TimeoutError:
-        diags.append("gw=timeout")
+    # 2. Chỉ chạy cổng ngoài IP Render nếu còn dư thời gian (tổng < 34s)
+    if (time.monotonic() - t0) < 34.0:
+        try:
+            pub, gw_note = await asyncio.wait_for(extract_youtube_external_gateways(yt_id, clean_yt_url), timeout=7.0)
+            if pub and pub.get("ok"):
+                print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) {gw_note} | {' | '.join(diags)}", flush=True)
+                return pub, ""
+            diags.append(gw_note)
+        except asyncio.TimeoutError:
+            diags.append("gw=timeout")
 
-    # 3. Nếu tổng thời gian vẫn dưới 24s -> thử nhanh 1 lượt không Cookie (android_vr)
-    if (time.monotonic() - t0) < 24.0:
+    # 3. Nếu chưa có Cookie và vẫn còn thời gian (< 24s) -> thử nhanh không Cookie (android_vr)
+    if (not diag["loaded"]) and (time.monotonic() - t0) < 24.0:
         try:
             async with MERGE_SEMAPHORE:
                 res, err = await asyncio.wait_for(
-                    asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, clean_yt_url, False, build_yt_extra(["android_vr"], ""), 7),
-                    timeout=10.0,
+                    asyncio.to_thread(
+                        _download_and_merge_mp4_sync,
+                        clean_yt_url,
+                        build_yt_extra(["android_vr"], ""),
+                        10,
+                    ),
+                    timeout=14.0,
                 )
             if res and res.get("ok"):
-                print(f"[YOUTUBE OK] avr | {' | '.join(diags)}", flush=True)
+                print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) avr | {' | '.join(diags)}", flush=True)
                 return res, ""
-            short_e = re.sub(r"\s+", " ", err or "fail")[:45]
+            short_e = re.sub(r"\s+", " ", err or "fail")[:60]
             diags.append(f"avr={short_e}")
         except asyncio.TimeoutError:
             diags.append("avr=timeout")
@@ -1293,7 +1323,7 @@ async def health():
     return {
         "ok": True,
         "service": "2kreup-dl-server",
-        "version": "1.5.8",
+        "version": "1.5.9",
         "node_ready": NODE_READY,
         "yt_cookies_loaded": diag["loaded"],
         "yt_cookie_count": diag["cookie_count"],
@@ -1385,6 +1415,11 @@ async def api_extract(request: Request):
             base_msg = "⚠️ Chưa có biến YT_COOKIES_B64 trên Render để tải YouTube."
         elif not diag["has_auth_cookie"]:
             base_msg = f"⚠️ File Cookie YouTube trên Render ({diag['cookie_count']} dòng) thiếu phiên đăng nhập (SAPISID/LOGIN_INFO)."
+        elif YT_PROXY_URL:
+            if "timeout38s" in err_y:
+                base_msg = "⏳ YouTube qua Proxy xử lý quá 38 giây (Proxy đang chậm hoặc nghẽn) — hãy thử đổi sang 1 IP Proxy khác trong danh sách Webshare!"
+            else:
+                base_msg = "⚠️ YouTube từ chối IP Proxy hiện tại hoặc Cookie hết hạn — hãy thử đổi 1 IP Proxy khác trên Webshare!"
         else:
             base_msg = "⚠️ IP máy chủ Render bị YouTube chặn (dù đã có Cookie) — hãy gắn thêm biến YT_PROXY_URL (Proxy miễn phí Webshare) trên Render!"
         return JSONResponse({"ok": False, "message": f"{base_msg} [{err_y[:150]}]", "detail": err_y[:220]})
