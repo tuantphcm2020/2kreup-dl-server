@@ -1,5 +1,5 @@
 """
-2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.6)
+2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.6.1)
 Nâng cấp v1.6 (Vá dứt điểm lỗi YouTube "new_player_ytcfg" trong 1 lần cập nhật):
 1. Tự động vá AST cho lỗi nội bộ `UnboundLocalError: new_player_ytcfg` của yt-dlp 2026.12.06 trước khi nạp yt-dlp
    (kết hợp requirements.txt loại trừ bản lỗi !=2026.12.06).
@@ -112,7 +112,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-app = FastAPI(title="2kreup Video Server v1.6", version="1.6.0")
+app = FastAPI(title="2kreup Video Server v1.6.1", version="1.6.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -327,7 +327,35 @@ async def ensure_douyin_guest_cookies() -> Tuple[str, Dict[str, str]]:
         return "", cookies_map
 
 
-NODE_READY = bool(shutil.which("node") or shutil.which("nodejs"))
+def _detect_js_runtimes() -> Tuple[Dict[str, Any], str, str]:
+    runtimes: Dict[str, Any] = {}
+    deno_ver = ""
+    node_ver = ""
+    deno_bin = shutil.which("deno")
+    if deno_bin:
+        try:
+            out = subprocess.check_output([deno_bin, "--version"], text=True, timeout=5)
+            m = re.search(r"deno\s+([0-9.]+)", out)
+            deno_ver = m.group(1) if m else "ok"
+            runtimes["deno"] = {"path": deno_bin}
+        except Exception:
+            pass
+    node_bin = shutil.which("node") or shutil.which("nodejs")
+    if node_bin:
+        try:
+            out = subprocess.check_output([node_bin, "-v"], text=True, timeout=5).strip()
+            node_ver = out.lstrip("v")
+            major = int(node_ver.split(".")[0]) if node_ver and node_ver[0].isdigit() else 0
+            if major >= 20:
+                runtimes["node"] = {"path": node_bin}
+        except Exception:
+            pass
+    return runtimes, deno_ver, node_ver
+
+
+JS_RUNTIMES, DENO_VERSION, NODE_VERSION = _detect_js_runtimes()
+NODE_READY = bool(JS_RUNTIMES)
+print(f"[STARTUP] js_runtimes={list(JS_RUNTIMES.keys())} deno={DENO_VERSION or 'none'} node={NODE_VERSION or 'none'}", flush=True)
 _YT_DIAG = get_youtube_cookie_diagnostics()
 
 
@@ -1026,19 +1054,19 @@ def _download_and_merge_mp4_sync(url: str, extra_opts: Optional[Dict[str, Any]] 
             }
         ),
         "format": (
-            "bestvideo[ext=mp4][vcodec^=avc1][height<=1440]+bestaudio[ext=m4a]/"
-            "bestvideo[vcodec^=avc1][height<=1440]+bestaudio/"
-            "best[ext=mp4][vcodec^=avc1][acodec!=none][height<=1440]/"
-            "bestvideo[ext=mp4][height<=1440]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=1440]+bestaudio/"
-            "best[ext=mp4][acodec!=none]/best"
+            "bestvideo[ext=mp4][vcodec^=avc1][height<=1920][width<=1920]+bestaudio[ext=m4a]/"
+            "bestvideo[vcodec^=avc1][height<=1920][width<=1920]+bestaudio/"
+            "bestvideo[ext=mp4][height<=1920][width<=1920]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=1920][width<=1920]+bestaudio/"
+            "best[ext=mp4][acodec!=none][vcodec!=none]/"
+            "bestvideo+bestaudio/best"
         ),
         "postprocessor_args": {
             "merger": ["-movflags", "+faststart"],
         },
     }
-    if NODE_READY:
-        ydl_opts["js_runtimes"] = {"node": {}}
+    if JS_RUNTIMES:
+        ydl_opts["js_runtimes"] = dict(JS_RUNTIMES)
     if extra_opts:
         ydl_opts.update(extra_opts)
 
@@ -1121,8 +1149,8 @@ def _run_ytdlp_fast_or_merge_sync(url: str, force_merge: bool = False, extra_opt
                 }
             ),
         }
-        if NODE_READY:
-            ydl_opts["js_runtimes"] = {"node": {}}
+        if JS_RUNTIMES:
+            ydl_opts["js_runtimes"] = dict(JS_RUNTIMES)
         if extra_opts:
             ydl_opts.update(extra_opts)
         try:
@@ -1323,29 +1351,30 @@ def _compact_yt_err(err: str, max_len: int = 80) -> str:
 
 
 class _YtDiagLogger:
-    """Ghi lại cảnh báo/lỗi quan trọng của yt-dlp & plugin bgutil PO Token vào Render Logs."""
+    """Ghi lại cảnh báo/lỗi quan trọng của yt-dlp, Deno/JS runtime & plugin bgutil PO Token."""
     def __init__(self, tag: str) -> None:
         self.tag = tag
-        self.pot_notes: List[str] = []
+        self.key_warns: List[str] = []
 
     def debug(self, msg: str) -> None:
         s = str(msg or "")
-        if "bgutil" in s.lower() or "pot" in s.lower():
-            if len(self.pot_notes) < 3:
-                self.pot_notes.append(s[:90])
+        if "bgutil" in s.lower() or "po token" in s.lower():
             print(f"[YT:{self.tag}] {s[:160]}", flush=True)
 
     def warning(self, msg: str) -> None:
         s = str(msg or "")
-        if any(k in s.lower() for k in ("bgutil", "po token", "pot", "bot", "cookie", "reload", "ejs", "node")):
-            print(f"[YT-WARN:{self.tag}] {s[:180]}", flush=True)
+        low = s.lower()
+        if any(k in low for k in ("javascript", "runtime", "deno", "node", "ejs", "bgutil", "po token", "only images", "n challenge", "bot", "cookie", "reload")):
+            print(f"[YT-WARN:{self.tag}] {s[:200]}", flush=True)
+            if len(self.key_warns) < 2:
+                short_w = re.sub(r"^WARNING:\s*\[youtube\]\s*(?:[A-Za-z0-9_-]{11}:\s*)?", "", s, flags=re.I)
+                self.key_warns.append(short_w[:65])
 
     def error(self, msg: str) -> None:
         print(f"[YT-ERR:{self.tag}] {str(msg or '')[:200]}", flush=True)
 
 
 def _extract_youtube_via_pytubefix_sync(clean_yt_url: str, yt_id: str, proxy_url: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
-    """Kênh dự phòng độc lập hoàn toàn ngoài yt-dlp bằng pytubefix (chỉ chạy nếu đã cài pytubefix)."""
     if not PYTUBEFIX_READY or PyTubeFixYT is None:
         return None, "not_installed"
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
@@ -1376,21 +1405,22 @@ def _extract_youtube_via_pytubefix_sync(clean_yt_url: str, yt_id: str, proxy_url
 
 async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """
-    Luồng YouTube v1.6 ổn định toàn diện:
-    1. Lượt chính (Cookie + PO Token `twokreup-pot`): chạy `["mweb", "web"]` KHÔNG dùng `player_skip`
-       (để yt-dlp đọc đủ ytcfg + lấy PO Token thực từ twokreup-pot), giữ UA gốc của yt-dlp, ngân sách 26s.
-    2. Lượt phụ (Cookie + PO Token): chạy `["tv"]` (KHÔNG dùng `player_skip`), ngân sách 14s nếu lượt 1 lỗi sớm.
-    3. Kênh độc lập `pytubefix` (ANDROID_VR / IOS / TV) nếu đã cài và còn thời gian.
-    4. Dự phòng nhanh yt-dlp `android_vr` không Cookie + các cổng ngoài Render (SSVid/Piped/Invidious).
+    Luồng YouTube v1.6.1 (Vá triệt để lỗi 'Requested format is not available'):
+    - Dùng Deno 2.x (hoặc Node >= 20) làm JS runtime chuẩn để yt-dlp-ejs giải mã trọn vẹn tham số n của YouTube.
+    - Bộ lọc format hỗ trợ đầy đủ video Shorts dọc 9:16 (720x1280, 1080x1920) + dự phòng bestvideo+bestaudio/best.
+    - Lượt 2A: ["mweb"] kèm Cookie + PO Token (tối đa 22s).
+    - Lượt 2B: ["web", "tv"] kèm Cookie + PO Token nếu Lượt 2A chưa lấy được (tối đa 16s).
     """
     t0 = time.monotonic()
     yt_id = extract_youtube_id(url)
     clean_yt_url = f"https://www.youtube.com/watch?v={yt_id}" if yt_id else url
     diag = get_youtube_cookie_diagnostics()
     ytdlp_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "?")
+    js_tag = ",".join(JS_RUNTIMES.keys()) if JS_RUNTIMES else f"none(node={NODE_VERSION or '0'})"
     diags: List[str] = [
         f"id={yt_id}",
         f"ydl={ytdlp_ver}",
+        f"js={js_tag}",
         f"ck={diag['cookie_count']}/{'auth' if diag['has_auth_cookie'] else 'noauth'}",
     ]
     if YT_PROXY_LIST:
@@ -1406,7 +1436,7 @@ async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], st
         cookie_path: str,
         proxy_url: str = "",
         use_pot: bool = True,
-        tag: str = "yt",
+        logger_obj: Optional[_YtDiagLogger] = None,
         stage_box: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         ext_args: Dict[str, Any] = {"youtube": {"player_client": clients}}
@@ -1415,13 +1445,14 @@ async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], st
         opts: Dict[str, Any] = {
             "extractor_args": ext_args,
             "remote_components": ["ejs:github"],
-            "logger": _YtDiagLogger(tag),
+            "logger": logger_obj or _YtDiagLogger("yt"),
             "format": (
-                "bestvideo[ext=mp4][vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/"
-                "best[ext=mp4][vcodec^=avc1][acodec!=none][height<=1080]/"
-                "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
-                "bestvideo[height<=1080]+bestaudio/"
-                "best[ext=mp4][acodec!=none]/best"
+                "bestvideo[ext=mp4][vcodec^=avc1][height<=1920][width<=1920]+bestaudio[ext=m4a]/"
+                "bestvideo[vcodec^=avc1][height<=1920][width<=1920]+bestaudio/"
+                "bestvideo[ext=mp4][height<=1920][width<=1920]+bestaudio[ext=m4a]/"
+                "bestvideo[height<=1920][width<=1920]+bestaudio/"
+                "best[ext=mp4][acodec!=none][vcodec!=none]/"
+                "bestvideo+bestaudio/best"
             ),
         }
         if cookie_path and os.path.isfile(cookie_path):
@@ -1443,13 +1474,14 @@ async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], st
     if YT_PROXY_LIST:
         px1 = _pick_next_yt_proxy()
         stage1 = {"stage": "extract_info"}
+        log1 = _YtDiagLogger("px_nock")
         try:
             async with MERGE_SEMAPHORE:
                 res, err = await asyncio.wait_for(
                     asyncio.to_thread(
                         _download_and_merge_mp4_sync,
                         clean_yt_url,
-                        build_yt_extra(["android_vr"], "", proxy_url=px1, use_pot=False, tag="px_nock", stage_box=stage1),
+                        build_yt_extra(["android_vr"], "", proxy_url=px1, use_pot=False, logger_obj=log1, stage_box=stage1),
                         10,
                     ),
                     timeout=14.0,
@@ -1461,22 +1493,23 @@ async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], st
         except asyncio.TimeoutError:
             diags.append(f"px_nock=timeout14s@{stage1['stage']}")
 
-    # Lượt 2A (Chính — Cookie + PO Token): ["mweb", "web"] KHÔNG bỏ webpage -> lấy đủ ytcfg & PO Token!
+    # Lượt 2A (Chính — Cookie + PO Token + Deno): chạy riêng 1 client ["mweb"] (tối đa 22s)
     if diag["loaded"] and (time.monotonic() - t0) < 22.0:
         px2 = _pick_next_yt_proxy() if YT_PROXY_LIST else ""
         tmp_ck = _make_temp_cookie_copy(YT_COOKIE_FILE)
         stage2 = {"stage": "extract_info"}
+        log2 = _YtDiagLogger("ck_mweb")
         finished_cleanly = False
-        clients_2a = ["mweb", "web"] if pot_ok else ["tv", "web"]
-        budget_2a = max(18.0, min(28.0, 38.0 - (time.monotonic() - t0)))
+        clients_2a = ["mweb"] if pot_ok else ["tv"]
+        budget_2a = max(16.0, min(22.0, 36.0 - (time.monotonic() - t0)))
         try:
             async with MERGE_SEMAPHORE:
                 res, err = await asyncio.wait_for(
                     asyncio.to_thread(
                         _download_and_merge_mp4_sync,
                         clean_yt_url,
-                        build_yt_extra(clients_2a, tmp_ck, proxy_url=px2, use_pot=pot_ok, tag="ck_mweb", stage_box=stage2),
-                        15,
+                        build_yt_extra(clients_2a, tmp_ck, proxy_url=px2, use_pot=pot_ok, logger_obj=log2, stage_box=stage2),
+                        14,
                     ),
                     timeout=budget_2a,
                 )
@@ -1484,7 +1517,8 @@ async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], st
             if res and res.get("ok"):
                 print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) ck_mweb | {' | '.join(diags)}", flush=True)
                 return res, ""
-            diags.append(f"ck_mweb={_compact_yt_err(err, 80)}")
+            warn_hint = f" ({log2.key_warns[0]})" if log2.key_warns else ""
+            diags.append(f"ck_mweb={_compact_yt_err(err, 65)}{warn_hint}")
         except asyncio.TimeoutError:
             diags.append(f"ck_mweb=timeout{int(budget_2a)}s@{stage2['stage']}")
         finally:
@@ -1494,31 +1528,32 @@ async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], st
                 except Exception:
                     pass
 
-    # Lượt 2B (Dự phòng Cookie — client tv nếu Lượt 2A lỗi sớm < 24s)
-    if diag["loaded"] and (time.monotonic() - t0) < 24.0:
+    # Lượt 2B (Dự phòng Cookie + PO Token + Deno): ["web", "tv"] (ngân sách tới 16s)
+    if diag["loaded"] and (time.monotonic() - t0) < 28.0:
         px2b = _pick_next_yt_proxy() if YT_PROXY_LIST else ""
         tmp_ck2 = _make_temp_cookie_copy(YT_COOKIE_FILE)
         stage2b = {"stage": "extract_info"}
+        log2b = _YtDiagLogger("ck_webtv")
         finished_cleanly2 = False
-        budget_2b = max(10.0, min(15.0, 39.0 - (time.monotonic() - t0)))
+        budget_2b = max(10.0, min(16.0, 40.0 - (time.monotonic() - t0)))
         try:
             async with MERGE_SEMAPHORE:
                 res, err = await asyncio.wait_for(
                     asyncio.to_thread(
                         _download_and_merge_mp4_sync,
                         clean_yt_url,
-                        build_yt_extra(["tv"], tmp_ck2, proxy_url=px2b, use_pot=pot_ok, tag="ck_tv", stage_box=stage2b),
+                        build_yt_extra(["web", "tv"], tmp_ck2, proxy_url=px2b, use_pot=pot_ok, logger_obj=log2b, stage_box=stage2b),
                         12,
                     ),
                     timeout=budget_2b,
                 )
             finished_cleanly2 = True
             if res and res.get("ok"):
-                print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) ck_tv | {' | '.join(diags)}", flush=True)
+                print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) ck_webtv | {' | '.join(diags)}", flush=True)
                 return res, ""
-            diags.append(f"ck_tv={_compact_yt_err(err, 75)}")
+            diags.append(f"ck_webtv={_compact_yt_err(err, 65)}")
         except asyncio.TimeoutError:
-            diags.append(f"ck_tv=timeout@{stage2b['stage']}")
+            diags.append(f"ck_webtv=timeout@{stage2b['stage']}")
         finally:
             if finished_cleanly2 and tmp_ck2 and tmp_ck2 != YT_COOKIE_FILE:
                 try:
@@ -1526,31 +1561,17 @@ async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], st
                 except Exception:
                     pass
 
-    # Lượt 3 (Kênh độc lập PyTubeFix nếu đã cài trong requirements.txt và còn thời gian < 30s)
-    if PYTUBEFIX_READY and (time.monotonic() - t0) < 30.0:
-        try:
-            px_ptf = _pick_next_yt_proxy() if YT_PROXY_LIST else ""
-            res_ptf, ptf_note = await asyncio.wait_for(
-                asyncio.to_thread(_extract_youtube_via_pytubefix_sync, clean_yt_url, yt_id, px_ptf),
-                timeout=9.0,
-            )
-            if res_ptf and res_ptf.get("ok"):
-                print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) {ptf_note} | {' | '.join(diags)}", flush=True)
-                return res_ptf, ""
-            diags.append(f"ptf={ptf_note}")
-        except asyncio.TimeoutError:
-            diags.append("ptf=timeout")
-
-    # Lượt 4: Thử nhanh yt-dlp android_vr không Cookie (nếu còn thời gian < 30s)
+    # Lượt 3 (Dự phòng nhanh android_vr không Cookie nếu còn dư thời gian < 30s)
     if (time.monotonic() - t0) < 30.0:
         stage3 = {"stage": "extract_info"}
+        log3 = _YtDiagLogger("avr")
         try:
             async with MERGE_SEMAPHORE:
                 res, err = await asyncio.wait_for(
                     asyncio.to_thread(
                         _download_and_merge_mp4_sync,
                         clean_yt_url,
-                        build_yt_extra(["android_vr"], "", proxy_url="", use_pot=False, tag="avr", stage_box=stage3),
+                        build_yt_extra(["android_vr"], "", proxy_url="", use_pot=False, logger_obj=log3, stage_box=stage3),
                         8,
                     ),
                     timeout=9.0,
@@ -1558,11 +1579,11 @@ async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], st
             if res and res.get("ok"):
                 print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) avr | {' | '.join(diags)}", flush=True)
                 return res, ""
-            diags.append(f"avr={_compact_yt_err(err, 55)}")
+            diags.append(f"avr={_compact_yt_err(err, 50)}")
         except asyncio.TimeoutError:
             diags.append(f"avr=timeout@{stage3['stage']}")
 
-    # Lượt 5: Cổng ngoài IP Render nếu vẫn còn thời gian (< 40s)
+    # Lượt 4: Cổng ngoài IP Render nếu vẫn còn thời gian (< 40s)
     if (time.monotonic() - t0) < 40.0:
         try:
             pub, gw_note = await asyncio.wait_for(extract_youtube_external_gateways(yt_id, clean_yt_url), timeout=5.5)
@@ -1587,10 +1608,13 @@ async def health():
     return {
         "ok": True,
         "service": "2kreup-dl-server",
-        "version": "1.6.0",
+        "version": "1.6.1",
         "ytdlp_patch": YTDLP_PATCH_STATUS,
         "pytubefix_ready": PYTUBEFIX_READY,
         "node_ready": NODE_READY,
+        "deno_version": DENO_VERSION,
+        "node_version": NODE_VERSION,
+        "js_runtimes": list(JS_RUNTIMES.keys()),
         "ytdlp_version": getattr(getattr(yt_dlp, "version", None), "__version__", "?"),
         "yt_cookies_loaded": diag["loaded"],
         "yt_cookie_count": diag["cookie_count"],
