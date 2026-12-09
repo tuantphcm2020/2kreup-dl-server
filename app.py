@@ -1,12 +1,14 @@
 """
-2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.6.2)
-Nâng cấp v1.6 (Vá dứt điểm lỗi YouTube "new_player_ytcfg" trong 1 lần cập nhật):
-1. Tự động vá AST cho lỗi nội bộ `UnboundLocalError: new_player_ytcfg` của yt-dlp 2026.12.06 trước khi nạp yt-dlp
-   (kết hợp requirements.txt loại trừ bản lỗi !=2026.12.06).
-2. Tối ưu luồng YouTube Cookie + PO Token (`twokreup-pot`):
-   - Bỏ `player_skip=["webpage", "configs"]` để yt-dlp đọc đủ ytcfg + lấy PO Token từ `twokreup-pot` cho client `mweb`/`web`/`tv`.
-   - Thêm logger gọn in cảnh báo PO Token/YouTube ra Render Logs và mở rộng chuỗi chẩn đoán trả về không bị cắt cụt.
-   - Tích hợp thêm tầng dự phòng độc lập `pytubefix` (nếu có cài trong requirements.txt) chạy ngoài yt-dlp.
+2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.7)
+Nâng cấp v1.7:
+1. Gỡ bỏ hoàn toàn toàn bộ mã nguồn tải YouTube cho nhẹ RAM/CPU.
+   Nếu nhận link YouTube -> trả thẳng thông báo yêu cầu thêm video MP4 từ máy.
+2. Bổ sung tải video từ Shopee Video (không logo Shopee):
+   - Hỗ trợ mọi dạng link chia sẻ từ App & Web Shopee: vn.shp.ee, shp.ee, s.shopee.vn, sv.shopee.vn/share-video/...,
+     shopee.vn/universal-link/..., sv.shopee.co.id / com.my / co.th / ph / sg / com.br và link CDN vod.susercontent.com.
+   - Bóc tách đa tầng: giải link rút gọn + phân tích HTML/JSON (__NEXT_DATA__, __INITIAL_STATE__, LD+JSON, meta, video tag)
+     ưu tiên tuyệt đối luồng gốc KHÔNG LOGO (videoUrl / playUrl / origin_video_url / noWatermarkUrl), loại trừ link watermarkUrl.
+   - Dự phòng chuẩn hóa H.264/AAC bằng FFmpeg nếu nguồn trả về HLS/codec lạ.
 3. Giữ nguyên 100% luồng Douyin (App & PC), TikTok, Facebook Reels & Instagram Reels (H.264/AAC) đang chạy ổn định.
 """
 
@@ -25,94 +27,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import httpx
-def _auto_patch_ytdlp_new_player_ytcfg() -> str:
-    """
-    Vá tự động lỗi UnboundLocalError: cannot access local variable 'new_player_ytcfg'
-    trước khi import yt_dlp (an toàn 100%, xác minh cú pháp bằng ast.parse trước khi ghi).
-    """
-    import ast
-    import importlib.util
-
-    try:
-        spec = importlib.util.find_spec("yt_dlp")
-        if not spec or not spec.submodule_search_locations:
-            return "no_spec"
-        pkg_dir = list(spec.submodule_search_locations)[0]
-        target = os.path.join(pkg_dir, "extractor", "youtube", "_video.py")
-        if not os.path.isfile(target):
-            return "no_file"
-
-        with open(target, "r", encoding="utf-8") as f:
-            file_src = f.read()
-
-        if "new_player_ytcfg" not in file_src:
-            return "not_affected"
-        if "# 2kreup_ytcfg_fix" in file_src:
-            return "already_patched"
-
-        tree = ast.parse(file_src)
-        insert_positions: List[int] = []
-
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                uses_var = any(
-                    isinstance(sub, ast.Name) and sub.id == "new_player_ytcfg"
-                    for sub in ast.walk(node)
-                )
-                if not uses_var or not node.body:
-                    continue
-                first_stmt = node.body[0]
-                if (
-                    isinstance(first_stmt, ast.Expr)
-                    and isinstance(getattr(first_stmt, "value", None), ast.Constant)
-                    and isinstance(first_stmt.value.value, str)
-                    and len(node.body) > 1
-                ):
-                    first_stmt = node.body[1]
-                if (
-                    isinstance(first_stmt, ast.Assign)
-                    and len(first_stmt.targets) == 1
-                    and isinstance(first_stmt.targets[0], ast.Name)
-                    and first_stmt.targets[0].id == "new_player_ytcfg"
-                ):
-                    continue
-                insert_positions.append(first_stmt.lineno)
-
-        if not insert_positions:
-            return "no_fn_match"
-
-        lines = file_src.splitlines(keepends=True)
-        for lineno in sorted(set(insert_positions), reverse=True):
-            idx = lineno - 1
-            if 0 <= idx < len(lines):
-                m_ind = re.match(r"^([ \t]*)", lines[idx])
-                indent = m_ind.group(1) if m_ind else "        "
-                lines.insert(idx, f"{indent}new_player_ytcfg = {{}}  # 2kreup_ytcfg_fix\n")
-
-        patched_src = "".join(lines)
-        ast.parse(patched_src)
-        with open(target, "w", encoding="utf-8", newline="\n") as f:
-            f.write(patched_src)
-        return f"patched_{len(insert_positions)}_fn"
-    except Exception as exc:
-        return f"skip:{str(exc)[:40]}"
-
-
-YTDLP_PATCH_STATUS = _auto_patch_ytdlp_new_player_ytcfg()
-print(f"[STARTUP] ytdlp_patch={YTDLP_PATCH_STATUS}", flush=True)
-
 import yt_dlp
-try:
-    from pytubefix import YouTube as PyTubeFixYT  # type: ignore
-    PYTUBEFIX_READY = True
-except Exception:
-    PyTubeFixYT = None
-    PYTUBEFIX_READY = False
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-app = FastAPI(title="2kreup Video Server v1.6.2", version="1.6.2")
+app = FastAPI(title="2kreup Video Server v1.7", version="1.7.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -123,13 +43,7 @@ app.add_middleware(
 )
 
 API_SECRET = os.environ.get("API_SECRET", "").strip()
-_RAW_POT_URL = os.environ.get("POT_SERVER_URL", "").strip().rstrip("/")
-POT_SERVER_URL = re.sub(r"/(?:ping|get_pot)$", "", _RAW_POT_URL, flags=re.I).rstrip("/")
-YT_PROXY_URL = os.environ.get("YT_PROXY_URL", "").strip()
-YT_PROXY_LIST = [p.strip() for p in re.split(r"[\r\n,;]+", YT_PROXY_URL) if p.strip()]
-_YT_PROXY_IDX = 0
 TMP_DL_DIR = "/tmp/2kreup_dl"
-YT_COOKIE_FILE = "/tmp/yt_cookies.txt"
 DY_COOKIE_FILE = "/tmp/dy_cookies.txt"
 os.makedirs(TMP_DL_DIR, exist_ok=True)
 YTDLP_CACHE_DIR = "/tmp/.cache/yt-dlp"
@@ -142,6 +56,8 @@ _DY_GUEST_COOKIE_TS = 0.0
 _DY_GUEST_COOKIES_MAP: Dict[str, str] = {}
 MAX_FILESIZE_BYTES = 85 * 1024 * 1024
 
+YT_UNSUPPORTED_MSG = "⚠️ Không hỗ trợ tải YouTube, hãy thêm video MP4 từ máy của bạn."
+
 CHROME_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -150,6 +66,10 @@ IPHONE_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
 )
+ANDROID_CHROME_UA = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+)
 ANDROID_WECHAT_UA = (
     "Mozilla/5.0 (Linux; Android 13; M2012K11AC Build/TKQ1.220829.002; wv) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/116.0.0.0 Mobile Safari/537.36 "
@@ -157,7 +77,7 @@ ANDROID_WECHAT_UA = (
 )
 
 
-def _json_cookies_to_netscape(raw_text: str, default_domain: str = ".youtube.com") -> str:
+def _json_cookies_to_netscape(raw_text: str, default_domain: str = ".douyin.com") -> str:
     try:
         arr = json.loads(raw_text)
         if not isinstance(arr, list) or not arr:
@@ -179,62 +99,7 @@ def _json_cookies_to_netscape(raw_text: str, default_domain: str = ".youtube.com
         return ""
 
 
-def get_youtube_cookie_diagnostics() -> Dict[str, Any]:
-    raw_b64 = os.environ.get("YT_COOKIES_B64", "").strip()
-    raw_txt = os.environ.get("YT_COOKIES", "").strip()
-    content = ""
-
-    if raw_b64:
-        try:
-            cleaned = re.sub(r"\s+", "", raw_b64)
-            content = base64.b64decode(cleaned).decode("utf-8", errors="ignore").strip()
-        except Exception:
-            content = ""
-    elif raw_txt:
-        content = raw_txt.replace("\\n", "\n").strip()
-
-    if content:
-        content = content.replace("\r\n", "\n").replace("\r", "\n")
-        if content.lstrip().startswith("["):
-            converted = _json_cookies_to_netscape(content, ".youtube.com")
-            if converted:
-                content = converted
-        if "\t" in content:
-            if not content.startswith("# Netscape HTTP Cookie File"):
-                content = "# Netscape HTTP Cookie File\n" + content
-            try:
-                with open(YT_COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(content + "\n")
-            except Exception:
-                pass
-
-    cookie_count = 0
-    has_auth = False
-    auth_names = {"SAPISID", "__Secure-3PSID", "__Secure-1PSID", "LOGIN_INFO", "SID", "HSID"}
-    if os.path.isfile(YT_COOKIE_FILE):
-        try:
-            with open(YT_COOKIE_FILE, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    ln = line.strip()
-                    if not ln or (ln.startswith("#") and not ln.startswith("#HttpOnly_")):
-                        continue
-                    parts = ln.split("\t")
-                    if len(parts) >= 7:
-                        cookie_count += 1
-                        if parts[5].strip() in auth_names and parts[6].strip():
-                            has_auth = True
-        except Exception:
-            pass
-
-    return {
-        "loaded": cookie_count > 0,
-        "cookie_count": cookie_count,
-        "has_auth_cookie": has_auth,
-    }
-
-
 def _make_temp_cookie_copy(src_file: str) -> str:
-    """Tạo bản sao tạm để yt-dlp không bao giờ ghi đè hỏng file cookie gốc sau mỗi lần chạy."""
     if not src_file or not os.path.isfile(src_file):
         return ""
     dst = os.path.join(TMP_DL_DIR, f"ck_{uuid.uuid4().hex[:10]}.txt")
@@ -327,38 +192,6 @@ async def ensure_douyin_guest_cookies() -> Tuple[str, Dict[str, str]]:
         return "", cookies_map
 
 
-def _detect_js_runtimes() -> Tuple[Dict[str, Any], str, str]:
-    runtimes: Dict[str, Any] = {}
-    deno_ver = ""
-    node_ver = ""
-    deno_bin = shutil.which("deno")
-    if deno_bin:
-        try:
-            out = subprocess.check_output([deno_bin, "--version"], text=True, timeout=5)
-            m = re.search(r"deno\s+([0-9.]+)", out)
-            deno_ver = m.group(1) if m else "ok"
-            runtimes["deno"] = {"path": deno_bin}
-        except Exception:
-            pass
-    node_bin = shutil.which("node") or shutil.which("nodejs")
-    if node_bin:
-        try:
-            out = subprocess.check_output([node_bin, "-v"], text=True, timeout=5).strip()
-            node_ver = out.lstrip("v")
-            major = int(node_ver.split(".")[0]) if node_ver and node_ver[0].isdigit() else 0
-            if major >= 20:
-                runtimes["node"] = {"path": node_bin}
-        except Exception:
-            pass
-    return runtimes, deno_ver, node_ver
-
-
-JS_RUNTIMES, DENO_VERSION, NODE_VERSION = _detect_js_runtimes()
-NODE_READY = bool(JS_RUNTIMES)
-print(f"[STARTUP] js_runtimes={list(JS_RUNTIMES.keys())} deno={DENO_VERSION or 'none'} node={NODE_VERSION or 'none'}", flush=True)
-_YT_DIAG = get_youtube_cookie_diagnostics()
-
-
 def cleanup_old_tmp_files(max_age_sec: int = 600) -> None:
     now = time.time()
     try:
@@ -390,8 +223,11 @@ def clean_title(raw: str, fallback: str = "video") -> str:
     t = html_lib.unescape(str(raw or "")).replace("\n", " ").replace("\r", " ")
     t = re.sub(r"\s+", " ", t).strip()
     t = re.sub(r"^[\d.,]+[KMBkmb]?\s+(?:views?|lượt xem|reactions?|lượt thích)[^|]*\|\s*", "", t, flags=re.I)
-    t = re.sub(r"\s*[|•·\-–]\s*(?:Facebook|Reels|Watch|TikTok|Instagram|YouTube|抖音).*$", "", t, flags=re.I).strip()
-    if len(t) < 2 or t.lower() in {"facebook", "watch", "reels", "video", "log in", "douyin", "tiktok"}:
+    t = re.sub(r"\s*[|•·\-–]\s*(?:Facebook|Reels|Watch|TikTok|Instagram|Shopee(?:\s+Video)?|抖音).*$", "", t, flags=re.I).strip()
+    if len(t) < 2 or t.lower() in {
+        "facebook", "watch", "reels", "video", "log in", "douyin", "tiktok",
+        "shopee", "shopee video", "check out my video on shopee video",
+    }:
         return fallback
     return t[:180]
 
@@ -404,12 +240,525 @@ def unescape_url(u: str) -> str:
         .replace("\\u002F", "/")
         .replace("\\u002f", "/")
         .replace("\\u0026", "&")
+        .replace("\\u003d", "=")
+        .replace("\\u003D", "=")
         .replace("\\/", "/")
         .replace("&amp;", "&")
         .strip()
     )
 
 
+def detect_platform(url: str) -> str:
+    low = (url or "").lower()
+    if any(k in low for k in ("youtube.com", "youtu.be", "youtube-nocookie.com")):
+        return "youtube"
+    if any(k in low for k in (
+        "sv.shopee.", "shp.ee", "s.shopee.", "shopee.vn", "shopee.co.", "shopee.com.",
+        "shopee.sg", "shopee.ph", "vod.susercontent.com", "cvf.shopee.",
+    )):
+        return "shopee"
+    if "tiktok.com" in low:
+        return "tiktok"
+    if "douyin.com" in low or "iesdouyin.com" in low:
+        return "douyin"
+    if any(k in low for k in ("facebook.com", "fb.watch", "fb.com", "fb.me")):
+        return "facebook"
+    if any(k in low for k in ("instagram.com", "instagr.am", "ddinstagram.com", "kkinstagram.com")):
+        return "instagram"
+    return "video"
+
+
+def extract_douyin_aweme_id(url: str) -> str:
+    if not url:
+        return ""
+    decoded = unquote(str(url))
+    for candidate in (url, decoded):
+        try:
+            parsed = urlparse(candidate)
+            qs = parse_qs(parsed.query)
+            for key in ("modal_id", "aweme_id", "vid", "item_ids", "item_id", "video_id"):
+                vals = qs.get(key)
+                if vals:
+                    m_q = re.search(r"(\d{15,22})", str(vals[0]))
+                    if m_q:
+                        return m_q.group(1)
+        except Exception:
+            pass
+
+        for pat in (
+            r"(?:modal_id|aweme_id|item_ids|item_id|vid)=([0-9]{15,22})",
+            r"/(?:video|note|slides|share/video|share/note|lvdetail|vsdetail)/(\d{15,22})",
+            r"douyin\.com/[^?#]*/(\d{17,22})(?:[/?#]|$)",
+        ):
+            m = re.search(pat, candidate, re.I)
+            if m:
+                return m.group(1)
+    return ""
+
+
+async def normalize_social_url(raw_url: str) -> Tuple[str, str, str]:
+    url = extract_first_url(raw_url)
+    plat = detect_platform(url)
+    low = url.lower()
+    prefetched_html = ""
+
+    if plat == "youtube":
+        return url, "youtube", ""
+
+    if "ddinstagram.com" in low or "kkinstagram.com" in low:
+        url = re.sub(r"https?://(?:www\.)?(?:dd|kk)instagram\.com/", "https://www.instagram.com/", url, flags=re.I)
+        low = url.lower()
+        plat = "instagram"
+
+    need_redirect = any(
+        k in low
+        for k in (
+            "v.douyin.com",
+            "vt.tiktok.com",
+            "vm.tiktok.com",
+            "t.tiktok.com",
+            "lite.tiktok.com",
+            "tiktok.com/t/",
+            "fb.watch",
+            "fb.me",
+            "fb.com/",
+            "facebook.com/share/",
+            "m.facebook.com/share/",
+            "web.facebook.com/share/",
+            "instagram.com/share/",
+            "instagr.am/",
+            "shp.ee",
+            "s.shopee.",
+            "universal-link",
+            "sv.shopee.",
+        )
+    )
+
+    if need_redirect and "vod.susercontent.com" not in low:
+        ua = IPHONE_UA if ("douyin" in low or plat == "shopee") else CHROME_UA
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=14.0) as client:
+                r = await client.get(
+                    url,
+                    headers={
+                        "User-Agent": ua,
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "vi-VN,vi;q=0.9,zh-CN;q=0.8,en;q=0.7",
+                    },
+                )
+                final_u = str(r.url or "").strip()
+                if "douyin" in low or plat == "shopee":
+                    prefetched_html = r.text or ""
+                if "facebook.com" in final_u.lower() and "next=" in final_u.lower():
+                    qs = parse_qs(urlparse(final_u).query)
+                    nxt = (qs.get("next") or [""])[0]
+                    for _ in range(2):
+                        if "%3A" in nxt or "%2F" in nxt:
+                            nxt = unquote(nxt)
+                    if nxt.startswith("http"):
+                        url = nxt
+                        plat = detect_platform(url)
+                elif final_u.startswith("http") and "login" not in final_u.lower():
+                    url = final_u
+                    plat = detect_platform(url)
+        except Exception:
+            pass
+
+    if plat == "douyin":
+        aid = extract_douyin_aweme_id(url)
+        if aid:
+            url = f"https://www.douyin.com/video/{aid}"
+    elif plat == "facebook":
+        url = re.sub(r"^https?://(?:m|mbasic|web)\.facebook\.com/", "https://www.facebook.com/", url, flags=re.I)
+        url = re.sub(r"^https?://(?:www\.)?fb\.com/", "https://www.facebook.com/", url, flags=re.I)
+    elif plat == "instagram":
+        url = re.sub(r"^https?://(?:m\.)?instagr\.am/", "https://www.instagram.com/", url, flags=re.I)
+        m_ig = re.search(r"instagram\.com/(?:[^/?#]+/)?(reel|reels|p|tv)/([A-Za-z0-9_-]+)", url, re.I)
+        if m_ig:
+            kind = "reel" if m_ig.group(1).lower() in ("reel", "reels") else m_ig.group(1).lower()
+            url = f"https://www.instagram.com/{kind}/{m_ig.group(2)}/"
+
+    return url, plat, prefetched_html
+
+
+# =============================================================================
+# SHOPEE VIDEO EXTRACTOR (ƯU TIÊN TUYỆT ĐỐI BẢN KHÔNG LOGO SHOPEE)
+# =============================================================================
+def _is_shopee_watermark_url(u: str) -> bool:
+    low = (u or "").lower()
+    return any(k in low for k in (
+        "watermark", "_wm.", "-wm.", "/wm/", "water_mark", "down-bs-",
+    ))
+
+
+def _score_shopee_candidate(url: str, key_hint: str = "") -> int:
+    u = unescape_url(url)
+    if not u.startswith("http"):
+        return -999
+    low = u.lower()
+    kh = (key_hint or "").lower()
+    if any(bad in low for bad in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".css", ".js", ".ico", "avatar", "cover")):
+        return -999
+    if not any(ok in low for ok in (".mp4", ".m3u8", "vod.susercontent.com", "cvf.shopee", "/mms/", "video")):
+        return -999
+
+    sc = 10
+    if "vod.susercontent.com" in low or "cvf.shopee" in low:
+        sc += 60
+    if ".mp4" in low:
+        sc += 40
+    elif ".m3u8" in low:
+        sc += 15
+
+    # Ưu tiên mạnh các khóa JSON chứa bản gốc KHÔNG LOGO
+    if any(k in kh for k in ("nowatermark", "no_watermark", "origin", "original", "playurl", "play_url", "videourl", "video_url", "rawvideo", "clean")):
+        sc += 120
+    # Phạt nặng các khóa hoặc đường dẫn chứa logo Shopee (watermark)
+    if any(k in kh for k in ("watermark", "downloadurl", "download_url", "wmurl", "wm_url")):
+        sc -= 200
+    if _is_shopee_watermark_url(low):
+        sc -= 180
+    return sc
+
+
+def _collect_shopee_candidates_from_obj(obj: Any, out_urls: List[Tuple[int, str, bool]], out_titles: List[str], key_hint: str = "") -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k or "").lower()
+            if isinstance(v, str):
+                if v.startswith("http"):
+                    sc = _score_shopee_candidate(v, kl)
+                    if sc > -500:
+                        is_wm = ("watermark" in kl) or ("downloadurl" in kl) or ("download_url" in kl) or _is_shopee_watermark_url(v)
+                        out_urls.append((sc, unescape_url(v), is_wm))
+                elif kl in ("caption", "desc", "description", "title", "video_caption", "video_title", "content") and 3 <= len(v.strip()) <= 300:
+                    if not v.strip().startswith("http"):
+                        out_titles.append(v.strip())
+            elif isinstance(v, (dict, list)):
+                _collect_shopee_candidates_from_obj(v, out_urls, out_titles, kl)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                _collect_shopee_candidates_from_obj(item, out_urls, out_titles, key_hint)
+            elif isinstance(item, str) and item.startswith("http"):
+                sc = _score_shopee_candidate(item, key_hint)
+                if sc > -500:
+                    is_wm = ("watermark" in key_hint) or _is_shopee_watermark_url(item)
+                    out_urls.append((sc, unescape_url(item), is_wm))
+
+
+def _extract_shopee_redirect_from_html(html_txt: str) -> str:
+    if not html_txt:
+        return ""
+    for pat in (
+        r'https?://sv\.shopee\.[a-z.]+/share-video/[A-Za-z0-9_=%-]+',
+        r'<meta[^>]+http-equiv=["\']refresh["\'][^>]+content=["\'][^"\']*url=([^"\'>\s]+)',
+        r'window\.location(?:\.href|\.replace)?\s*(?:=|\()\s*["\'](https?://[^"\']+)["\']',
+        r'"(?:universal_link|deep_link|redirect_url|share_url|web_url)"\s*:\s*"(https?:[^"]+share-video[^"]+)"',
+    ):
+        m = re.search(pat, html_txt, re.I)
+        if m:
+            u = unescape_url(m.group(1) if m.lastindex else m.group(0))
+            if u.startswith("http") and "login" not in u.lower():
+                return u
+    return ""
+
+
+def _parse_shopee_html(html_txt: str, fallback_id: str) -> Tuple[str, str, bool, str]:
+    """Trả về (video_url, title, has_watermark, note)."""
+    if not html_txt or len(html_txt) < 120:
+        return "", f"shopee_{fallback_id}", False, "empty"
+
+    candidates: List[Tuple[int, str, bool]] = []
+    titles: List[str] = []
+
+    # 1. __NEXT_DATA__
+    m_next = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>([\s\S]*?)</script>', html_txt, re.I)
+    if m_next:
+        try:
+            _collect_shopee_candidates_from_obj(json.loads(m_next.group(1)), candidates, titles)
+        except Exception:
+            pass
+
+    # 2. window.__INITIAL_STATE__ / window.__PRELOADED_STATE__
+    for marker in (r"window\.__INITIAL_STATE__\s*=\s*\{", r"window\.__PRELOADED_STATE__\s*=\s*\{", r"window\.__DATA__\s*=\s*\{"):
+        obj = _decode_json_after_marker(html_txt, marker)
+        if obj is not None:
+            _collect_shopee_candidates_from_obj(obj, candidates, titles)
+
+    # 3. application/ld+json
+    for m_ld in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>([\s\S]*?)</script>', html_txt, re.I):
+        try:
+            _collect_shopee_candidates_from_obj(json.loads(m_ld.group(1)), candidates, titles)
+        except Exception:
+            pass
+
+    # 4. JSON key-value regex cho các trường phổ biến trên sv.shopee.vn
+    for key_pat, hint in (
+        (r'"(noWatermarkUrl|no_watermark_url|origin_video_url|originalVideoUrl|playUrl|play_url|videoUrl|video_url|mp4Url|mp4_url)"\s*:\s*"(https?:[^"]+)"', None),
+        (r'"(watermarkUrl|watermark_url|downloadUrl|download_url)"\s*:\s*"(https?:[^"]+)"', None),
+    ):
+        for m in re.finditer(key_pat, html_txt, re.I):
+            k_name = m.group(1)
+            u = unescape_url(m.group(2))
+            sc = _score_shopee_candidate(u, k_name)
+            if sc > -500:
+                is_wm = ("watermark" in k_name.lower()) or ("download" in k_name.lower()) or _is_shopee_watermark_url(u)
+                candidates.append((sc, u, is_wm))
+
+    # 5. <meta property="og:video..."> & <video src=...>
+    for pat in (
+        r'<meta[^>]+property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+        r'<meta[^>]+content=["\'](https?://[^"\']+)["\'][^>]+property=["\']og:video(?::url|:secure_url)?["\']',
+        r'<video[^>]+src=["\'](https?://[^"\']+)["\']',
+        r'<source[^>]+src=["\'](https?://[^"\']+)["\']',
+    ):
+        for m in re.finditer(pat, html_txt, re.I):
+            u = unescape_url(m.group(1))
+            sc = _score_shopee_candidate(u, "playUrl")
+            if sc > -500:
+                candidates.append((sc, u, _is_shopee_watermark_url(u)))
+
+    # 6. Quét mọi URL CDN vod.susercontent.com / cvf.shopee.*.mp4 trực tiếp trong HTML
+    for m in re.finditer(
+        r'https?:(?:\\u002F|\\/|/){2}[A-Za-z0-9.-]*(?:vod\.susercontent\.com|cvf\.shopee\.[a-z.]+)[^"\'\s<>\\]+\.(?:mp4|m3u8)[^"\'\s<>\\]*',
+        html_txt,
+        re.I,
+    ):
+        u = unescape_url(m.group(0))
+        sc = _score_shopee_candidate(u, "cdn")
+        if sc > -500:
+            candidates.append((sc, u, _is_shopee_watermark_url(u)))
+
+    # Tiêu đề từ meta / title
+    for t_pat in (
+        r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<title[^>]*>([^<]+)</title>',
+    ):
+        m_t = re.search(t_pat, html_txt, re.I)
+        if m_t:
+            titles.append(m_t.group(1))
+
+    best_title = f"shopee_{fallback_id}"
+    for cand_t in titles:
+        ct = clean_title(cand_t, "")
+        if ct and len(ct) >= 3:
+            best_title = ct
+            break
+
+    if not candidates:
+        low_h = html_txt.lower()
+        if "verify" in low_h or "captcha" in low_h or "traffic" in low_h or "robot" in low_h:
+            return "", best_title, False, "captcha"
+        return "", best_title, False, f"no_mp4_{len(html_txt)}"
+
+    # Luôn ưu tiên tuyệt đối bản KHÔNG LOGO nếu có ít nhất 1 ứng viên không watermark!
+    clean_cands = [c for c in candidates if not c[2]]
+    pool = clean_cands if clean_cands else candidates
+    pool.sort(key=lambda x: x[0], reverse=True)
+    _, best_url, is_wm = pool[0]
+    return best_url, best_title, is_wm, ("clean_ok" if not is_wm else "wm_only")
+
+
+def _extract_shopee_share_id(url: str) -> str:
+    m = re.search(r"/share-video/([A-Za-z0-9_=%-]+)", url or "", re.I)
+    if m:
+        return unquote(m.group(1)).strip()
+    qs = parse_qs(urlparse(url or "").query)
+    for k in ("videoId", "video_id", "postId", "post_id", "id", "shareId"):
+        if qs.get(k):
+            return str(qs[k][0]).strip()
+    return ""
+
+
+async def extract_shopee_video(raw_url: str, canonical_url: str, prefetched_html: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Tải video từ App Shopee Video (ưu tiên 100% bản KHÔNG LOGO Shopee):
+    1. Nếu là link MP4 trực tiếp từ vod.susercontent.com / cvf.shopee -> dùng ngay.
+    2. Giải mã link rút gọn (vn.shp.ee / shp.ee / s.shopee.vn / universal-link) sang trang sv.shopee.vn/share-video/...
+    3. Phân tích HTML/JSON trang share-video (với cả UA iPhone Safari & Android Chrome) để lấy luồng gốc KHÔNG LOGO.
+    4. Thử gọi API H5 công khai của sv.shopee nếu trang HTML bị dựng bằng JS.
+    5. Nếu luồng lấy được là HLS (.m3u8) -> tự động ghép thành MP4 H.264/AAC bằng FFmpeg để mở mượt trên điện thoại.
+    """
+    diags: List[str] = []
+    cur_url = canonical_url or raw_url
+    low_u = cur_url.lower()
+
+    # Trường hợp dán thẳng link CDN MP4 của Shopee
+    if ("vod.susercontent.com" in low_u or "cvf.shopee." in low_u) and ".mp4" in low_u:
+        return {
+            "ok": True,
+            "platform": "shopee",
+            "title": f"shopee_{int(time.time())}",
+            "filename": f"shopee_{int(time.time())}.mp4",
+            "videoUrl": cur_url,
+            "referer": "https://sv.shopee.vn/",
+            "ua": IPHONE_UA,
+            "message": "✅ Đã lấy video Shopee Video (không logo)!",
+        }, "direct_cdn"
+
+    # Nếu HTML ban đầu là trang trung gian chuyển hướng JS/meta-refresh -> giải tiếp sang sv.shopee.vn/share-video/...
+    if prefetched_html:
+        hop_url = _extract_shopee_redirect_from_html(prefetched_html)
+        if hop_url and hop_url != cur_url and "share-video" in hop_url.lower():
+            cur_url = hop_url
+            prefetched_html = ""
+            diags.append("hop=ok")
+
+    share_id = _extract_shopee_share_id(cur_url) or _extract_shopee_share_id(raw_url)
+    safe_id = re.sub(r"[^A-Za-z0-9]", "", share_id)[:14] or str(int(time.time()))
+    parsed_cur = urlparse(cur_url)
+    sv_host = parsed_cur.netloc if "sv.shopee." in (parsed_cur.netloc or "").lower() else "sv.shopee.vn"
+    diags.append(f"sid={safe_id[:8]}")
+
+    async def _finalize_shopee_url(vurl: str, title: str, is_wm: bool, tag: str) -> Dict[str, Any]:
+        # Nếu là luồng HLS (.m3u8) -> tải & ghép thành MP4 H.264/AAC trên Render để Safari/Chrome đọc mượt
+        if ".m3u8" in vurl.lower():
+            async with MERGE_SEMAPHORE:
+                res_m, _ = await asyncio.to_thread(
+                    _download_and_merge_mp4_sync,
+                    vurl,
+                    {"http_headers": {"User-Agent": IPHONE_UA, "Referer": f"https://{sv_host}/"}},
+                    18,
+                )
+            if res_m and res_m.get("ok"):
+                res_m["platform"] = "shopee"
+                res_m["title"] = title
+                res_m["filename"] = f"shopee_{safe_id}.mp4"
+                res_m["message"] = (
+                    "✅ Đã tải video Shopee Video không logo (chuẩn MP4 H.264)!"
+                    if not is_wm
+                    else "✅ Đã tải video Shopee Video (bản gốc duy nhất có sẵn)!"
+                )
+                return res_m
+        return {
+            "ok": True,
+            "platform": "shopee",
+            "title": title,
+            "filename": f"shopee_{safe_id}.mp4",
+            "videoUrl": vurl,
+            "referer": f"https://{sv_host}/",
+            "ua": IPHONE_UA,
+            "noWatermark": not is_wm,
+            "message": (
+                f"✅ Đã lấy video Shopee Video không logo ({tag})!"
+                if not is_wm
+                else f"✅ Đã lấy video Shopee Video ({tag} — nguồn Shopee chỉ lưu bản này)!"
+            ),
+        }
+
+    # Tầng 1: Phân tích HTML đã tải sẵn (nếu có)
+    if prefetched_html:
+        vurl, title, is_wm, note = _parse_shopee_html(prefetched_html, safe_id)
+        diags.append(f"pre={note}")
+        if vurl:
+            print(f"[SHOPEE OK] {' | '.join(diags)}", flush=True)
+            return await _finalize_shopee_url(vurl, title, is_wm, "Server PA2"), " | ".join(diags)
+
+    # Tầng 2: Gọi trực tiếp trang share-video với Mobile UA + Android UA
+    fetch_urls = [cur_url]
+    if share_id:
+        clean_sv = f"https://{sv_host}/share-video/{quote(share_id, safe='=')}"
+        if clean_sv not in fetch_urls:
+            fetch_urls.insert(0, clean_sv)
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=14.0) as client:
+        for idx_u, target_u in enumerate(fetch_urls[:2]):
+            for ua_tag, ua_str in (("ios", IPHONE_UA), ("and", ANDROID_CHROME_UA)):
+                try:
+                    r = await client.get(
+                        target_u,
+                        headers={
+                            "User-Agent": ua_str,
+                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                            "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
+                            "Referer": f"https://{sv_host}/",
+                        },
+                    )
+                    # Nếu trả về trang redirect HTML tiếp -> đi theo 1 bước nữa
+                    hop2 = _extract_shopee_redirect_from_html(r.text)
+                    html_body = r.text
+                    if hop2 and "share-video" in hop2.lower() and hop2 != str(r.url):
+                        r2 = await client.get(
+                            hop2,
+                            headers={"User-Agent": ua_str, "Accept-Language": "vi-VN,vi;q=0.9", "Referer": f"https://{sv_host}/"},
+                        )
+                        html_body = r2.text
+                        if not share_id:
+                            share_id = _extract_shopee_share_id(str(r2.url)) or _extract_shopee_share_id(hop2)
+
+                    vurl, title, is_wm, note = _parse_shopee_html(html_body, safe_id)
+                    diags.append(f"h{idx_u}_{ua_tag}={r.status_code}:{note}")
+                    if vurl:
+                        print(f"[SHOPEE OK] {' | '.join(diags)}", flush=True)
+                        return await _finalize_shopee_url(vurl, title, is_wm, "Server PA2"), " | ".join(diags)
+                    if note == "captcha":
+                        break
+                except Exception as exc:
+                    diags.append(f"h{idx_u}_{ua_tag}=err:{str(exc)[:18]}")
+
+        # Tầng 3: Thử các endpoint JSON H5 của sv.shopee nếu đã tách được share_id
+        if share_id:
+            api_endpoints = [
+                f"https://{sv_host}/api/v1/share/h5/get_video_info?share_id={quote(share_id)}",
+                f"https://{sv_host}/api/v1/share/h5/video_detail?share_id={quote(share_id)}",
+                f"https://{sv_host}/api/v1/video/share_info?video_id={quote(share_id)}",
+            ]
+            for a_idx, ep in enumerate(api_endpoints):
+                try:
+                    ra = await client.get(
+                        ep,
+                        headers={
+                            "User-Agent": IPHONE_UA,
+                            "Accept": "application/json, text/plain, */*",
+                            "Referer": f"https://{sv_host}/share-video/{quote(share_id, safe='=')}",
+                        },
+                        timeout=8.0,
+                    )
+                    if ra.status_code != 200:
+                        diags.append(f"api{a_idx}={ra.status_code}")
+                        continue
+                    try:
+                        ja = ra.json()
+                    except Exception:
+                        diags.append(f"api{a_idx}=nonjson")
+                        continue
+                    cands: List[Tuple[int, str, bool]] = []
+                    tits: List[str] = []
+                    _collect_shopee_candidates_from_obj(ja, cands, tits)
+                    if cands:
+                        clean_c = [c for c in cands if not c[2]]
+                        pool = clean_c if clean_c else cands
+                        pool.sort(key=lambda x: x[0], reverse=True)
+                        _, vurl, is_wm = pool[0]
+                        title = clean_title(tits[0], f"shopee_{safe_id}") if tits else f"shopee_{safe_id}"
+                        diags.append(f"api{a_idx}=ok")
+                        print(f"[SHOPEE OK] {' | '.join(diags)}", flush=True)
+                        return await _finalize_shopee_url(vurl, title, is_wm, "API Shopee"), " | ".join(diags)
+                    diags.append(f"api{a_idx}=empty")
+                except Exception as exc:
+                    diags.append(f"api{a_idx}=err:{str(exc)[:16]}")
+
+    # Tầng 4: Dự phòng cuối cùng qua yt-dlp (generic extractor)
+    async with MERGE_SEMAPHORE:
+        res_ydl, err_ydl = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, fetch_urls[0], False, None, 12)
+    if res_ydl and res_ydl.get("ok"):
+        res_ydl["platform"] = "shopee"
+        res_ydl["message"] = "✅ Đã lấy video Shopee Video (Server PA2)!"
+        print(f"[SHOPEE OK] ydl | {' | '.join(diags)}", flush=True)
+        return res_ydl, " | ".join(diags)
+    if err_ydl:
+        diags.append(f"ydl={err_ydl[:35]}")
+
+    summary = " | ".join(diags)
+    print(f"[SHOPEE FAIL] {summary}", flush=True)
+    return None, summary
+
+
+# =============================================================================
+# DOUYIN / TIKTOK / FACEBOOK / INSTAGRAM (GIỮ NGUYÊN 100% ĐANG CHẠY ỔN ĐỊNH)
+# =============================================================================
 def find_douyin_item(obj: Any) -> Optional[Dict[str, Any]]:
     if isinstance(obj, dict):
         vir = obj.get("videoInfoRes")
@@ -576,129 +925,6 @@ def _parse_savetik_html(html_frag: str, fallback_title: str) -> Tuple[str, str]:
             best_score = sc
             best_url = u
     return best_url, title
-
-
-def detect_platform(url: str) -> str:
-    low = (url or "").lower()
-    if "tiktok.com" in low:
-        return "tiktok"
-    if "douyin.com" in low or "iesdouyin.com" in low:
-        return "douyin"
-    if any(k in low for k in ("facebook.com", "fb.watch", "fb.com", "fb.me")):
-        return "facebook"
-    if any(k in low for k in ("instagram.com", "instagr.am", "ddinstagram.com", "kkinstagram.com")):
-        return "instagram"
-    if "youtube.com" in low or "youtu.be" in low:
-        return "youtube"
-    return "video"
-
-
-def extract_douyin_aweme_id(url: str) -> str:
-    if not url:
-        return ""
-    decoded = unquote(str(url))
-    for candidate in (url, decoded):
-        try:
-            parsed = urlparse(candidate)
-            qs = parse_qs(parsed.query)
-            for key in ("modal_id", "aweme_id", "vid", "item_ids", "item_id", "video_id"):
-                vals = qs.get(key)
-                if vals:
-                    m_q = re.search(r"(\d{15,22})", str(vals[0]))
-                    if m_q:
-                        return m_q.group(1)
-        except Exception:
-            pass
-
-        for pat in (
-            r"(?:modal_id|aweme_id|item_ids|item_id|vid)=([0-9]{15,22})",
-            r"/(?:video|note|slides|share/video|share/note|lvdetail|vsdetail)/(\d{15,22})",
-            r"douyin\.com/[^?#]*/(\d{17,22})(?:[/?#]|$)",
-        ):
-            m = re.search(pat, candidate, re.I)
-            if m:
-                return m.group(1)
-    return ""
-
-
-async def normalize_social_url(raw_url: str) -> Tuple[str, str, str]:
-    url = extract_first_url(raw_url)
-    plat = detect_platform(url)
-    low = url.lower()
-    prefetched_html = ""
-
-    if "ddinstagram.com" in low or "kkinstagram.com" in low:
-        url = re.sub(r"https?://(?:www\.)?(?:dd|kk)instagram\.com/", "https://www.instagram.com/", url, flags=re.I)
-        low = url.lower()
-        plat = "instagram"
-
-    need_redirect = any(
-        k in low
-        for k in (
-            "v.douyin.com",
-            "vt.tiktok.com",
-            "vm.tiktok.com",
-            "t.tiktok.com",
-            "lite.tiktok.com",
-            "tiktok.com/t/",
-            "fb.watch",
-            "fb.me",
-            "fb.com/",
-            "facebook.com/share/",
-            "m.facebook.com/share/",
-            "web.facebook.com/share/",
-            "instagram.com/share/",
-            "instagr.am/",
-        )
-    )
-
-    if need_redirect:
-        ua = IPHONE_UA if "douyin" in low else CHROME_UA
-        try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=14.0) as client:
-                r = await client.get(
-                    url,
-                    headers={
-                        "User-Agent": ua,
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                        "Accept-Language": "vi-VN,vi;q=0.9,zh-CN;q=0.8,en;q=0.7",
-                    },
-                )
-                final_u = str(r.url or "").strip()
-                if "douyin" in low:
-                    prefetched_html = r.text or ""
-                if "facebook.com" in final_u.lower() and "next=" in final_u.lower():
-                    qs = parse_qs(urlparse(final_u).query)
-                    nxt = (qs.get("next") or [""])[0]
-                    for _ in range(2):
-                        if "%3A" in nxt or "%2F" in nxt:
-                            nxt = unquote(nxt)
-                    if nxt.startswith("http"):
-                        url = nxt
-                        plat = detect_platform(url)
-                elif final_u.startswith("http") and "login" not in final_u.lower():
-                    url = final_u
-                    plat = detect_platform(url)
-        except Exception:
-            pass
-
-    if plat == "douyin":
-        aid = extract_douyin_aweme_id(url)
-        if aid:
-            url = f"https://www.douyin.com/video/{aid}"
-    elif plat == "facebook":
-        url = re.sub(r"^https?://(?:m|mbasic|web)\.facebook\.com/", "https://www.facebook.com/", url, flags=re.I)
-        url = re.sub(r"^https?://(?:www\.)?fb\.com/", "https://www.facebook.com/", url, flags=re.I)
-    elif plat == "instagram":
-        url = re.sub(r"^https?://(?:m\.)?instagr\.am/", "https://www.instagram.com/", url, flags=re.I)
-        m_ig = re.search(r"instagram\.com/(?:[^/?#]+/)?(reel|reels|p|tv)/([A-Za-z0-9_-]+)", url, re.I)
-        if m_ig:
-            kind = "reel" if m_ig.group(1).lower() in ("reel", "reels") else m_ig.group(1).lower()
-            url = f"https://www.instagram.com/{kind}/{m_ig.group(2)}/"
-    elif plat == "youtube":
-        url = re.sub(r"^https?://(?:m|music)\.youtube\.com/", "https://www.youtube.com/", url, flags=re.I)
-
-    return url, plat, prefetched_html
 
 
 async def extract_via_tikwm(url: str, platform: str = "tiktok", aweme_id: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
@@ -1045,14 +1271,10 @@ def _download_and_merge_mp4_sync(url: str, extra_opts: Optional[Dict[str, Any]] 
         "max_filesize": MAX_FILESIZE_BYTES,
         "outtmpl": out_tmpl,
         "merge_output_format": "mp4",
-        "http_headers": (
-            {"Accept-Language": "en-US,en;q=0.9"}
-            if plat == "youtube"
-            else {
-                "User-Agent": CHROME_UA,
-                "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
-            }
-        ),
+        "http_headers": {
+            "User-Agent": CHROME_UA,
+            "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+        },
         "format": (
             "bestvideo[ext=mp4][vcodec^=avc1][height<=1920][width<=1920]+bestaudio[ext=m4a]/"
             "bestvideo[vcodec^=avc1][height<=1920][width<=1920]+bestaudio/"
@@ -1065,8 +1287,6 @@ def _download_and_merge_mp4_sync(url: str, extra_opts: Optional[Dict[str, Any]] 
             "merger": ["-movflags", "+faststart"],
         },
     }
-    if JS_RUNTIMES:
-        ydl_opts["js_runtimes"] = dict(JS_RUNTIMES)
     if extra_opts:
         ydl_opts.update(extra_opts)
 
@@ -1140,17 +1360,11 @@ def _run_ytdlp_fast_or_merge_sync(url: str, force_merge: bool = False, extra_opt
             "socket_timeout": sock_timeout,
             "retries": 1,
             "cachedir": YTDLP_CACHE_DIR,
-            "http_headers": (
-                {"Accept-Language": "en-US,en;q=0.9"}
-                if plat == "youtube"
-                else {
-                    "User-Agent": CHROME_UA,
-                    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
-                }
-            ),
+            "http_headers": {
+                "User-Agent": CHROME_UA,
+                "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+            },
         }
-        if JS_RUNTIMES:
-            ydl_opts["js_runtimes"] = dict(JS_RUNTIMES)
         if extra_opts:
             ydl_opts.update(extra_opts)
         try:
@@ -1176,424 +1390,23 @@ def _run_ytdlp_fast_or_merge_sync(url: str, force_merge: bool = False, extra_opt
                         }, ""
         except Exception as exc:
             err_s = str(exc)
-            if any(k in err_s.lower() for k in ("confirm you're not a bot", "sign in to confirm", "fresh cookies", "login required", "private video")):
+            if any(k in err_s.lower() for k in ("login required", "private video", "not available")):
                 return None, err_s[:180]
 
     return _download_and_merge_mp4_sync(url, extra_opts=extra_opts, sock_timeout=sock_timeout)
-
-
-def extract_youtube_id(url: str) -> str:
-    m = re.search(r"(?:shorts/|live/|embed/|youtu\.be/|v=)([A-Za-z0-9_-]{11})", url or "")
-    return m.group(1) if m else ""
-
-
-async def extract_youtube_external_gateways(yt_id: str, clean_yt_url: str) -> Tuple[Optional[Dict[str, Any]], str]:
-    """
-    Chạy SONG SONG tất cả cổng YouTube ngoài IP Render (SSVid + Piped + Invidious) với timeout ngắn 6 giây
-    -> tổng thời gian tối đa chỉ ~7 giây thay vì 48 giây như bản cũ!
-    """
-    if not yt_id:
-        return None, "no_yt_id"
-
-    async def _try_ssvid() -> Tuple[Optional[Dict[str, Any]], str]:
-        try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=6.0) as client:
-                r_ss = await client.post(
-                    "https://ssvid.net/api/ajax/search?hl=en",
-                    data={"query": clean_yt_url, "cf_token": "", "vt": "home"},
-                    headers={
-                        "User-Agent": CHROME_UA,
-                        "Origin": "https://ssvid.net",
-                        "Referer": "https://ssvid.net/",
-                        "X-Requested-With": "XMLHttpRequest",
-                    },
-                )
-                if r_ss.status_code != 200:
-                    return None, f"ssvid={r_ss.status_code}"
-                js = r_ss.json()
-                mp4_dict = ((js.get("links") or {}).get("mp4") or {}) if isinstance(js, dict) else {}
-                vid_key = str(js.get("vid") or yt_id)
-                title = clean_title(js.get("title", ""), f"youtube_{yt_id}")
-                picked_k = ""
-                for pref_q in ("720p", "1080p", "480p", "360p"):
-                    for item in mp4_dict.values():
-                        if isinstance(item, dict) and pref_q in str(item.get("q") or "").lower() and item.get("k"):
-                            picked_k = str(item["k"])
-                            break
-                    if picked_k:
-                        break
-                if not picked_k:
-                    return None, "ssvid=no_k"
-                r_cv = await client.post(
-                    "https://ssvid.net/api/ajax/convert?hl=en",
-                    data={"vid": vid_key, "k": picked_k},
-                    headers={
-                        "User-Agent": CHROME_UA,
-                        "Origin": "https://ssvid.net",
-                        "Referer": "https://ssvid.net/",
-                        "X-Requested-With": "XMLHttpRequest",
-                    },
-                    timeout=7.0,
-                )
-                jc = r_cv.json()
-                dlink = str(jc.get("dlink") or "") if isinstance(jc, dict) else ""
-                if dlink.startswith("http"):
-                    return {
-                        "ok": True,
-                        "platform": "youtube",
-                        "title": title,
-                        "filename": f"yt_{yt_id}.mp4",
-                        "videoUrl": dlink,
-                        "referer": "https://ssvid.net/",
-                        "ua": CHROME_UA,
-                        "message": "✅ Đã lấy video YouTube / Shorts (Kênh SSVid)!",
-                    }, "ssvid=ok"
-                return None, "ssvid=no_dl"
-        except Exception:
-            return None, "ssvid=err"
-
-    async def _try_piped(idx_p: int, host: str) -> Tuple[Optional[Dict[str, Any]], str]:
-        try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=6.0) as client:
-                r = await client.get(f"{host}/streams/{yt_id}", headers={"User-Agent": CHROME_UA, "Accept": "application/json"})
-                if r.status_code != 200:
-                    return None, f"p{idx_p}={r.status_code}"
-                j = r.json()
-                vstreams = j.get("videoStreams") or []
-                prog = [
-                    s for s in vstreams
-                    if not s.get("videoOnly")
-                    and str(s.get("mimeType") or "").lower().startswith("video/mp4")
-                    and str(s.get("url") or "").startswith("http")
-                ]
-                if prog:
-                    prog.sort(key=lambda s: int(s.get("height") or 0), reverse=True)
-                    return {
-                        "ok": True,
-                        "platform": "youtube",
-                        "title": clean_title(j.get("title", ""), f"youtube_{yt_id}"),
-                        "filename": f"yt_{yt_id}.mp4",
-                        "videoUrl": prog[0]["url"],
-                        "referer": "",
-                        "ua": CHROME_UA,
-                        "message": "✅ Đã lấy video YouTube / Shorts (Kênh Piped)!",
-                    }, f"p{idx_p}=ok"
-                return None, f"p{idx_p}=empty"
-        except Exception:
-            return None, f"p{idx_p}=err"
-
-    async def _try_invidious(idx_i: int, host: str) -> Tuple[Optional[Dict[str, Any]], str]:
-        try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=6.0) as client:
-                r = await client.get(f"{host}/api/v1/videos/{yt_id}", headers={"User-Agent": CHROME_UA, "Accept": "application/json"})
-                if r.status_code != 200:
-                    return None, f"inv{idx_i}={r.status_code}"
-                j = r.json()
-                fmts = j.get("formatStreams") or []
-                mp4s = [f for f in fmts if "mp4" in str(f.get("type") or "").lower() and str(f.get("url") or "").startswith("http")]
-                if mp4s:
-                    return {
-                        "ok": True,
-                        "platform": "youtube",
-                        "title": clean_title(j.get("title", ""), f"youtube_{yt_id}"),
-                        "filename": f"yt_{yt_id}.mp4",
-                        "videoUrl": mp4s[-1]["url"],
-                        "referer": "",
-                        "ua": CHROME_UA,
-                        "message": "✅ Đã lấy video YouTube / Shorts (Kênh Invidious)!",
-                    }, f"inv{idx_i}=ok"
-                return None, f"inv{idx_i}=empty"
-        except Exception:
-            return None, f"inv{idx_i}=err"
-
-    tasks = [
-        _try_ssvid(),
-        _try_piped(0, "https://api.piped.private.coffee"),
-        _try_piped(1, "https://pipedapi.kavin.rocks"),
-        _try_invidious(0, "https://inv.nadeko.net"),
-        _try_invidious(1, "https://yewtu.be"),
-    ]
-    results = await asyncio.gather(*tasks)
-    notes: List[str] = []
-    for res, note in results:
-        notes.append(note)
-        if res:
-            return res, note
-    return None, " | ".join(notes)
-
-
-def _pick_next_yt_proxy() -> str:
-    global _YT_PROXY_IDX
-    if not YT_PROXY_LIST:
-        return ""
-    p = YT_PROXY_LIST[_YT_PROXY_IDX % len(YT_PROXY_LIST)]
-    _YT_PROXY_IDX += 1
-    return p
-
-
-async def _ping_pot_server(timeout_sec: float = 4.0) -> Tuple[bool, str]:
-    if not POT_SERVER_URL:
-        return False, "off"
-    try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout_sec) as client:
-            r = await client.get(f"{POT_SERVER_URL}/ping")
-            if r.status_code == 200:
-                return True, "ok"
-            return False, f"http{r.status_code}"
-    except Exception:
-        return False, "sleep"
-
-
-def _compact_yt_err(err: str, max_len: int = 80) -> str:
-    s = re.sub(r"\s+", " ", str(err or "fail")).strip()
-    s = re.sub(r"^ERROR:\s*\[youtube\]\s*[A-Za-z0-9_-]{11}:\s*", "", s, flags=re.I)
-    return s[:max_len]
-
-
-class _YtDiagLogger:
-    """Ghi lại cảnh báo/lỗi quan trọng của yt-dlp, Deno/JS runtime & plugin bgutil PO Token."""
-    def __init__(self, tag: str) -> None:
-        self.tag = tag
-        self.key_warns: List[str] = []
-
-    def debug(self, msg: str) -> None:
-        s = str(msg or "")
-        if "bgutil" in s.lower() or "po token" in s.lower():
-            print(f"[YT:{self.tag}] {s[:160]}", flush=True)
-
-    def warning(self, msg: str) -> None:
-        s = str(msg or "")
-        low = s.lower()
-        if any(k in low for k in ("javascript", "runtime", "deno", "node", "ejs", "bgutil", "po token", "only images", "n challenge", "bot", "cookie", "reload")):
-            print(f"[YT-WARN:{self.tag}] {s[:200]}", flush=True)
-            if len(self.key_warns) < 2:
-                short_w = re.sub(r"^WARNING:\s*\[youtube\]\s*(?:[A-Za-z0-9_-]{11}:\s*)?", "", s, flags=re.I)
-                self.key_warns.append(short_w[:65])
-
-    def error(self, msg: str) -> None:
-        print(f"[YT-ERR:{self.tag}] {str(msg or '')[:200]}", flush=True)
-
-
-def _extract_youtube_via_pytubefix_sync(clean_yt_url: str, yt_id: str, proxy_url: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
-    if not PYTUBEFIX_READY or PyTubeFixYT is None:
-        return None, "not_installed"
-    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
-    last_err = "no_stream"
-    for cl in ("ANDROID_VR", "IOS", "TV"):
-        try:
-            kwargs: Dict[str, Any] = {"client": cl}
-            if proxies:
-                kwargs["proxies"] = proxies
-            yt = PyTubeFixYT(clean_yt_url, **kwargs)
-            prog = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc().first()
-            if prog and getattr(prog, "url", ""):
-                return {
-                    "ok": True,
-                    "platform": "youtube",
-                    "title": clean_title(getattr(yt, "title", ""), f"youtube_{yt_id}"),
-                    "filename": f"yt_{yt_id}.mp4",
-                    "videoUrl": str(prog.url),
-                    "referer": "",
-                    "ua": CHROME_UA,
-                    "message": f"✅ Đã lấy video YouTube / Shorts (Kênh PyTubeFix/{cl})!",
-                }, f"ptf_{cl}=ok"
-            last_err = f"{cl}:no_prog"
-        except Exception as exc:
-            last_err = f"{cl}:{str(exc)[:45]}"
-    return None, last_err
-
-
-async def extract_youtube_shorts(url: str) -> Tuple[Optional[Dict[str, Any]], str]:
-    """
-    Luồng YouTube v1.6.2 (Dùng bộ client mới nhất của yt-dlp 2026.11.23 để né SABR):
-    - Bỏ hoàn toàn `mweb` và `web` (bị YouTube ép SABR -> trả "Only images are available for download" hoặc timeout).
-    - Lượt 2A (Cookie + PO Token + Deno): `["tv_samsung", "web_embedded"]` (bộ mặc định có đăng nhập của yt-dlp 2026.11.23, ngân sách 22s).
-    - Lượt 2B (Không Cookie, nhẹ & né SABR): `["visionos", "ios_producer", "tv_samsung"]` (client mới bổ sung ở yt-dlp 2026.11.23, ngân sách 14s).
-    - Lượt 3 (Dự phòng): Cổng ngoài Render nếu còn thời gian (< 40s).
-    """
-    t0 = time.monotonic()
-    yt_id = extract_youtube_id(url)
-    clean_yt_url = f"https://www.youtube.com/watch?v={yt_id}" if yt_id else url
-    diag = get_youtube_cookie_diagnostics()
-    ytdlp_ver = getattr(getattr(yt_dlp, "version", None), "__version__", "?")
-    js_tag = ",".join(JS_RUNTIMES.keys()) if JS_RUNTIMES else f"none(node={NODE_VERSION or '0'})"
-    diags: List[str] = [
-        f"id={yt_id}",
-        f"ydl={ytdlp_ver}",
-        f"js={js_tag}",
-        f"ck={diag['cookie_count']}/{'auth' if diag['has_auth_cookie'] else 'noauth'}",
-    ]
-    if YT_PROXY_LIST:
-        diags.append(f"proxy={len(YT_PROXY_LIST)}")
-
-    pot_ok = False
-    if POT_SERVER_URL:
-        pot_ok, pot_note = await _ping_pot_server(timeout_sec=5.0)
-        diags.append(f"pot={pot_note}")
-
-    def build_yt_extra(
-        clients: List[str],
-        cookie_path: str,
-        proxy_url: str = "",
-        use_pot: bool = True,
-        logger_obj: Optional[_YtDiagLogger] = None,
-        stage_box: Optional[Dict[str, str]] = None,
-    ) -> Dict[str, Any]:
-        ext_args: Dict[str, Any] = {"youtube": {"player_client": clients}}
-        if use_pot and POT_SERVER_URL and pot_ok:
-            ext_args["youtubepot-bgutilhttp"] = {"base_url": [POT_SERVER_URL]}
-        opts: Dict[str, Any] = {
-            "extractor_args": ext_args,
-            "remote_components": ["ejs:github"],
-            "logger": logger_obj or _YtDiagLogger("yt"),
-            "format": (
-                "bestvideo[ext=mp4][vcodec^=avc1][height<=1920][width<=1920]+bestaudio[ext=m4a]/"
-                "bestvideo[vcodec^=avc1][height<=1920][width<=1920]+bestaudio/"
-                "bestvideo[ext=mp4][height<=1920][width<=1920]+bestaudio[ext=m4a]/"
-                "bestvideo[height<=1920][width<=1920]+bestaudio/"
-                "best[ext=mp4][acodec!=none][vcodec!=none]/"
-                "bestvideo+bestaudio/best"
-            ),
-        }
-        if cookie_path and os.path.isfile(cookie_path):
-            opts["cookiefile"] = cookie_path
-        if proxy_url:
-            opts["proxy"] = proxy_url
-        if stage_box is not None:
-            def _phook(d: Dict[str, Any]) -> None:
-                st = str(d.get("status") or "")
-                if st == "downloading":
-                    pct = str(d.get("_percent_str") or "").strip()
-                    stage_box["stage"] = f"dl:{pct}" if pct else "dl"
-                elif st == "finished":
-                    stage_box["stage"] = "merging"
-            opts["progress_hooks"] = [_phook]
-        return opts
-
-    # Lượt 1 (chỉ khi có Proxy): thử nhanh bộ client mới visionos + ios_producer không Cookie qua Proxy
-    if YT_PROXY_LIST:
-        px1 = _pick_next_yt_proxy()
-        stage1 = {"stage": "extract_info"}
-        log1 = _YtDiagLogger("px_new")
-        try:
-            async with MERGE_SEMAPHORE:
-                res, err = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        _download_and_merge_mp4_sync,
-                        clean_yt_url,
-                        build_yt_extra(["visionos", "ios_producer", "tv_samsung"], "", proxy_url=px1, use_pot=False, logger_obj=log1, stage_box=stage1),
-                        10,
-                    ),
-                    timeout=14.0,
-                )
-            if res and res.get("ok"):
-                print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) px_new | {' | '.join(diags)}", flush=True)
-                return res, ""
-            diags.append(f"px_new={_compact_yt_err(err, 60)}")
-        except asyncio.TimeoutError:
-            diags.append(f"px_new=timeout14s@{stage1['stage']}")
-
-    # Lượt 2A (Chính — Cookie + PO Token + Deno): tv_samsung + web_embedded (chuẩn yt-dlp 2026.11.23, né SABR!)
-    if diag["loaded"] and (time.monotonic() - t0) < 22.0:
-        px2 = _pick_next_yt_proxy() if YT_PROXY_LIST else ""
-        tmp_ck = _make_temp_cookie_copy(YT_COOKIE_FILE)
-        stage2 = {"stage": "extract_info"}
-        log2 = _YtDiagLogger("ck_tvsam")
-        finished_cleanly = False
-        budget_2a = max(16.0, min(22.0, 36.0 - (time.monotonic() - t0)))
-        try:
-            async with MERGE_SEMAPHORE:
-                res, err = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        _download_and_merge_mp4_sync,
-                        clean_yt_url,
-                        build_yt_extra(["tv_samsung", "web_embedded"], tmp_ck, proxy_url=px2, use_pot=pot_ok, logger_obj=log2, stage_box=stage2),
-                        14,
-                    ),
-                    timeout=budget_2a,
-                )
-            finished_cleanly = True
-            if res and res.get("ok"):
-                print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) ck_tvsam | {' | '.join(diags)}", flush=True)
-                return res, ""
-            warn_hint = f" ({log2.key_warns[0]})" if log2.key_warns else ""
-            diags.append(f"ck_tvsam={_compact_yt_err(err, 65)}{warn_hint}")
-        except asyncio.TimeoutError:
-            diags.append(f"ck_tvsam=timeout{int(budget_2a)}s@{stage2['stage']}")
-        finally:
-            if finished_cleanly and tmp_ck and tmp_ck != YT_COOKIE_FILE:
-                try:
-                    os.remove(tmp_ck)
-                except Exception:
-                    pass
-
-    # Lượt 2B (Không Cookie — bộ client mới nhẹ & né SABR: visionos + ios_producer + tv_samsung)
-    if (time.monotonic() - t0) < 30.0:
-        px2b = _pick_next_yt_proxy() if YT_PROXY_LIST else ""
-        stage2b = {"stage": "extract_info"}
-        log2b = _YtDiagLogger("nock_vis")
-        budget_2b = max(10.0, min(14.0, 40.0 - (time.monotonic() - t0)))
-        try:
-            async with MERGE_SEMAPHORE:
-                res, err = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        _download_and_merge_mp4_sync,
-                        clean_yt_url,
-                        build_yt_extra(["visionos", "ios_producer", "tv_samsung"], "", proxy_url=px2b, use_pot=pot_ok, logger_obj=log2b, stage_box=stage2b),
-                        10,
-                    ),
-                    timeout=budget_2b,
-                )
-            if res and res.get("ok"):
-                print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) nock_vis | {' | '.join(diags)}", flush=True)
-                return res, ""
-            warn_hint2 = f" ({log2b.key_warns[0]})" if log2b.key_warns else ""
-            diags.append(f"nock_vis={_compact_yt_err(err, 65)}{warn_hint2}")
-        except asyncio.TimeoutError:
-            diags.append(f"nock_vis=timeout@{stage2b['stage']}")
-
-    # Lượt 3: Cổng ngoài IP Render nếu vẫn còn thời gian (< 40s)
-    if (time.monotonic() - t0) < 40.0:
-        try:
-            pub, gw_note = await asyncio.wait_for(extract_youtube_external_gateways(yt_id, clean_yt_url), timeout=5.5)
-            if pub and pub.get("ok"):
-                print(f"[YOUTUBE OK] ({time.monotonic() - t0:.1f}s) {gw_note} | {' | '.join(diags)}", flush=True)
-                return pub, ""
-            diags.append(gw_note)
-        except asyncio.TimeoutError:
-            diags.append("gw=timeout")
-
-    summary = " | ".join(diags)
-    print(f"[YOUTUBE FAIL] ({time.monotonic() - t0:.1f}s) {summary}", flush=True)
-    return None, summary
 
 
 @app.get("/")
 @app.get("/health")
 async def health():
     cleanup_old_tmp_files(600)
-    diag = get_youtube_cookie_diagnostics()
-    pot_ok, pot_status = await _ping_pot_server(timeout_sec=3.5)
     return {
         "ok": True,
         "service": "2kreup-dl-server",
-        "version": "1.6.2",
-        "ytdlp_patch": YTDLP_PATCH_STATUS,
-        "pytubefix_ready": PYTUBEFIX_READY,
-        "node_ready": NODE_READY,
-        "deno_version": DENO_VERSION,
-        "node_version": NODE_VERSION,
-        "js_runtimes": list(JS_RUNTIMES.keys()),
+        "version": "1.7.0",
+        "supported": ["shopee", "douyin", "tiktok", "facebook", "instagram"],
         "ytdlp_version": getattr(getattr(yt_dlp, "version", None), "__version__", "?"),
-        "yt_cookies_loaded": diag["loaded"],
-        "yt_cookie_count": diag["cookie_count"],
-        "yt_has_auth_cookie": diag["has_auth_cookie"],
-        "yt_proxy_configured": bool(YT_PROXY_LIST),
-        "yt_proxy_count": len(YT_PROXY_LIST),
         "dy_custom_cookie": bool(os.environ.get("DY_COOKIES_B64", "").strip()),
-        "pot_configured": bool(POT_SERVER_URL),
-        "pot_status": pot_status,
-        "pot_reachable": pot_ok,
     }
 
 
@@ -1634,7 +1447,21 @@ async def api_extract(request: Request):
 
     url, plat, prefetched_html = await normalize_social_url(raw_url)
 
-    # 1. Douyin (App & PC mọi dạng)
+    # 0. Chặn ngay YouTube theo yêu cầu
+    if plat == "youtube":
+        return JSONResponse({"ok": False, "message": YT_UNSUPPORTED_MSG})
+
+    # 1. Shopee Video (không logo Shopee)
+    if plat == "shopee":
+        res_sp, sp_diag = await extract_shopee_video(raw_url, url, prefetched_html)
+        if res_sp and res_sp.get("ok"):
+            return JSONResponse(res_sp)
+        return JSONResponse({
+            "ok": False,
+            "message": f"⚠️ Không lấy được video Shopee Video này (kiểm tra link chia sẻ từ mục Shopee Video công khai) [{sp_diag[:200]}]",
+        })
+
+    # 2. Douyin (App & PC mọi dạng)
     if plat == "douyin":
         res_dy, dy_diag, is_slide = await extract_douyin(raw_url, url, prefetched_html)
         if res_dy and res_dy.get("ok"):
@@ -1646,7 +1473,7 @@ async def api_extract(request: Request):
             "message": f"⚠️ Douyin không trả về video [{dy_diag[:240]}]",
         })
 
-    # 2. TikTok
+    # 3. TikTok
     if plat == "tiktok":
         res_tw, _ = await extract_via_tikwm(url, platform="tiktok")
         if res_tw and res_tw.get("ok"):
@@ -1657,7 +1484,7 @@ async def api_extract(request: Request):
             return JSONResponse(res_ydl)
         return JSONResponse({"ok": False, "message": "⚠️ Không lấy được video TikTok (có thể là bài ảnh slide hoặc riêng tư)."})
 
-    # 3. Facebook Reels/Share & Instagram Reels/Share (H.264/AAC mở mượt trên điện thoại!)
+    # 4. Facebook Reels/Share & Instagram Reels/Share (H.264/AAC mở mượt trên điện thoại!)
     if plat in ("facebook", "instagram"):
         async with MERGE_SEMAPHORE:
             res_meta, err_m = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, url, False, None, 18)
@@ -1667,32 +1494,6 @@ async def api_extract(request: Request):
             "ok": False,
             "message": f"⚠️ Không lấy được video {plat.upper()} này (riêng tư / nhóm kín hoặc bị chặn)." + (f" [{err_m[:70]}]" if err_m else ""),
         })
-
-    # 4. YouTube / YouTube Shorts
-    if plat == "youtube":
-        res_yt, err_y = await extract_youtube_shorts(url)
-        if res_yt and res_yt.get("ok"):
-            return JSONResponse(res_yt)
-        diag = get_youtube_cookie_diagnostics()
-        if not diag["loaded"]:
-            base_msg = "⚠️ Chưa có biến YT_COOKIES_B64 trên Render để tải YouTube."
-        elif not diag["has_auth_cookie"]:
-            base_msg = f"⚠️ File Cookie YouTube trên Render ({diag['cookie_count']} dòng) thiếu phiên đăng nhập (SAPISID/LOGIN_INFO)."
-        elif YT_PROXY_LIST:
-            if "timeout" in err_y.lower():
-                base_msg = "⏳ Proxy hiện tại phản hồi chậm — hãy đổi sang IP Proxy khác trên Webshare (có thể dán 3–5 Proxy cách nhau bằng dấu phẩy vào YT_PROXY_URL)!"
-            else:
-                base_msg = "⚠️ IP Proxy này bị YouTube chặn — hãy thử đổi sang 1 IP Proxy khác trên Webshare (hoặc dán 3–5 Proxy cách nhau bằng dấu phẩy vào YT_PROXY_URL)!"
-        elif POT_SERVER_URL:
-            if "pot=sleep" in err_y or "pot=http" in err_y:
-                base_msg = "⏳ Dịch vụ PO Token (twokreup-pot) đang ngủ hoặc sai link — mở link /ping rồi thử tải lại!"
-            elif "ck_tvsam=timeout" in err_y.lower():
-                base_msg = "⏳ Render 0.1 CPU giải mã YouTube + PO Token quá thời gian — bấm thử lại 1 lần nữa (lượt sau có cache sẽ nhanh hơn)!"
-            else:
-                base_msg = "⚠️ YouTube vẫn từ chối yêu cầu dù đã kết nối Cookie & PO Token (xem mã chi tiết bên cạnh)."
-        else:
-            base_msg = "⚠️ IP máy chủ Render bị YouTube chặn (dù đã có Cookie) — hãy gắn thêm biến YT_PROXY_URL (Proxy dân cư) trên Render!"
-        return JSONResponse({"ok": False, "message": f"{base_msg} [{err_y[:320]}]", "detail": err_y[:360]})
 
     # 5. Link khác
     async with MERGE_SEMAPHORE:
@@ -1719,9 +1520,12 @@ async def api_proxy(
 
     low_t = target.lower()
     is_dy = any(k in low_t for k in ("snssdk.com", "douyinvod.com", "iesdouyin.com", "zjcdn.com", "byteimg.com"))
-    headers = {"User-Agent": ua or (IPHONE_UA if is_dy else CHROME_UA)}
+    is_sp = any(k in low_t for k in ("susercontent.com", "shopee."))
+    headers = {"User-Agent": ua or (IPHONE_UA if (is_dy or is_sp) else CHROME_UA)}
     if ref:
         headers["Referer"] = ref
+    elif is_sp:
+        headers["Referer"] = "https://sv.shopee.vn/"
     elif "facebook" in low_t or "fbcdn" in low_t:
         headers["Referer"] = "https://www.facebook.com/"
     elif "instagram" in low_t or "cdninstagram" in low_t:
