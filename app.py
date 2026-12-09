@@ -1,15 +1,15 @@
 """
-2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.5.4)
-Nâng cấp v1.5.4 (vá dứt điểm theo Render Logs thực tế):
-1. Facebook Reels / Instagram Reels trên điện thoại (iOS Safari / Android):
-   - Kiểm tra codec file sau ghép bằng ffprobe: nếu không phải H.264 (yuv420p) + AAC (VD: Facebook trả AV1/VP9/Opus),
-     tự động chuyển đổi siêu tốc sang H.264 + AAC + faststart để 100% điện thoại mở mượt có đủ hình & tiếng!
-2. Douyin (cả link App v.douyin.com lẫn link PC /user/...?modal_id=...):
-   - Sửa lỗi v1.5.3 bắn dồn 4 request TikWM cùng lúc gây chạm trần 1 req/giây.
-   - Ưu tiên link v.douyin.com (nếu từ App) và link chuẩn douyin.com/video/{id} (nếu từ PC), giãn nhịp 1.25s giữa các lượt gọi TikWM.
-3. YouTube Shorts (PA-A):
-   - Tự động nhận diện & chuyển đổi cả cookie dạng Netscape lẫn JSON; báo rõ trạng thái xác thực (yt_cookie_count, yt_has_auth_cookie) trên /health.
-   - Bật Node.js + remote_components=["ejs:github"] cho yt-dlp; tránh chạy lặp thừa khi gặp lỗi bot.
+2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.5.5)
+Nâng cấp v1.5.5 (chuyên trị dứt điểm cả 2 dạng link Douyin App & PC):
+1. Douyin (App v.douyin.com & PC /user/...?modal_id=... / /video/...):
+   - Tái sử dụng thẳng HTML trả về khi giải link rút gọn v.douyin.com (không bỏ qua rồi gọi lặp 2 lần dễ bị chặn).
+   - Dùng json.JSONDecoder().raw_decode() đọc window._ROUTER_DATA (hết lỗi trượt regex khi có dấu ';' hoặc JS nối sau),
+     đồng thời đọc thêm <script id="RENDER_DATA"> và mảng video.bit_rate (ưu tiên H.264).
+   - Tự phát hiện bài đăng ẢNH SLIDE (图文 / note / images) để báo rõ thay vì báo lỗi chung chung.
+   - Tự xin cookie khách ẩn danh (ttwid) từ ByteDance (không cần tài khoản Douyin!) nạp cho yt-dlp Douyin
+     để vượt lỗi "Fresh cookies (not necessarily logged in) are needed" thấy trên Render Logs.
+   - Ghi 1 dòng nhật ký [DOUYIN] gọn trên Render Logs + kèm mã chẩn đoán ngắn nếu gặp link lỗi.
+2. Giữ nguyên 100% luồng Facebook Reels / Instagram (H.264/AAC mở mượt trên điện thoại), TikTok & YouTube PA-A v1.5.4.
 """
 
 import asyncio
@@ -32,7 +32,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-app = FastAPI(title="2kreup Video Server v1.5.4", version="1.5.4")
+app = FastAPI(title="2kreup Video Server v1.5.5", version="1.5.5")
 
 app.add_middleware(
     CORSMiddleware,
@@ -46,11 +46,13 @@ API_SECRET = os.environ.get("API_SECRET", "").strip()
 POT_SERVER_URL = os.environ.get("POT_SERVER_URL", "").strip().rstrip("/")
 TMP_DL_DIR = "/tmp/2kreup_dl"
 YT_COOKIE_FILE = "/tmp/yt_cookies.txt"
+DY_COOKIE_FILE = "/tmp/dy_cookies.txt"
 os.makedirs(TMP_DL_DIR, exist_ok=True)
 
 MERGE_SEMAPHORE = asyncio.Semaphore(2)
 TIKWM_LOCK = asyncio.Lock()
 _LAST_TIKWM_TS = 0.0
+_DY_GUEST_COOKIE_TS = 0.0
 MAX_FILESIZE_BYTES = 85 * 1024 * 1024
 
 CHROME_UA = (
@@ -63,8 +65,7 @@ IPHONE_UA = (
 )
 
 
-def _json_cookies_to_netscape(raw_text: str) -> str:
-    """Chuyển đổi tự động nếu Admin lỡ xuất Cookie dạng JSON thay vì Netscape .txt."""
+def _json_cookies_to_netscape(raw_text: str, default_domain: str = ".youtube.com") -> str:
     try:
         arr = json.loads(raw_text)
         if not isinstance(arr, list) or not arr:
@@ -73,7 +74,7 @@ def _json_cookies_to_netscape(raw_text: str) -> str:
         for c in arr:
             if not isinstance(c, dict) or not c.get("name"):
                 continue
-            domain = str(c.get("domain") or ".youtube.com")
+            domain = str(c.get("domain") or default_domain)
             flag = "TRUE" if domain.startswith(".") else "FALSE"
             path = str(c.get("path") or "/")
             secure = "TRUE" if c.get("secure") else "FALSE"
@@ -87,7 +88,6 @@ def _json_cookies_to_netscape(raw_text: str) -> str:
 
 
 def get_youtube_cookie_diagnostics() -> Dict[str, Any]:
-    """Giải mã YT_COOKIES_B64 / YT_COOKIES ra file Netscape chuẩn và kiểm tra có chứa khóa đăng nhập thật hay không."""
     raw_b64 = os.environ.get("YT_COOKIES_B64", "").strip()
     raw_txt = os.environ.get("YT_COOKIES", "").strip()
     content = ""
@@ -103,7 +103,7 @@ def get_youtube_cookie_diagnostics() -> Dict[str, Any]:
 
     if content:
         if content.lstrip().startswith("["):
-            converted = _json_cookies_to_netscape(content)
+            converted = _json_cookies_to_netscape(content, ".youtube.com")
             if converted:
                 content = converted
         if "\t" in content:
@@ -138,6 +138,89 @@ def get_youtube_cookie_diagnostics() -> Dict[str, Any]:
         "cookie_count": cookie_count,
         "has_auth_cookie": has_auth,
     }
+
+
+async def ensure_douyin_guest_cookie_file() -> str:
+    """
+    Tự tạo file cookie khách ẩn danh cho yt-dlp Douyin (KHÔNG cần tài khoản đăng nhập!).
+    Hỗ trợ thêm biến môi trường DY_COOKIES_B64 nếu Admin muốn cấp tay.
+    """
+    global _DY_GUEST_COOKIE_TS
+
+    # 1. Nếu Admin có dán biến DY_COOKIES_B64 trên Render -> ưu tiên dùng luôn
+    raw_b64 = os.environ.get("DY_COOKIES_B64", "").strip()
+    if raw_b64:
+        try:
+            content = base64.b64decode(re.sub(r"\s+", "", raw_b64)).decode("utf-8", errors="ignore").strip()
+            if content.lstrip().startswith("["):
+                content = _json_cookies_to_netscape(content, ".douyin.com")
+            if content and "\t" in content:
+                if not content.startswith("# Netscape HTTP Cookie File"):
+                    content = "# Netscape HTTP Cookie File\n" + content
+                with open(DY_COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(content + "\n")
+                return DY_COOKIE_FILE
+        except Exception:
+            pass
+
+    # 2. Tái sử dụng cookie khách vừa tạo trong vòng 25 phút
+    if os.path.isfile(DY_COOKIE_FILE) and os.path.getsize(DY_COOKIE_FILE) > 40 and (time.time() - _DY_GUEST_COOKIE_TS) < 1500:
+        return DY_COOKIE_FILE
+
+    # 3. Xin cookie khách ẩn danh (ttwid + __ac_nonce) từ ByteDance
+    cookies_map: Dict[str, str] = {}
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+            # Đăng ký ttwid khách công khai
+            try:
+                r_tt = await client.post(
+                    "https://ttwid.bytedance.com/ttwid/union/register/",
+                    json={
+                        "region": "cn",
+                        "aid": 1768,
+                        "needFid": False,
+                        "service": "www.ixigua.com",
+                        "migrate_info": {"ticket": "", "source": "node"},
+                        "cbUrlProtocol": "https",
+                        "union": True,
+                    },
+                    headers={"User-Agent": CHROME_UA, "Content-Type": "application/json"},
+                )
+                for ck_name, ck_val in r_tt.cookies.items():
+                    if ck_val:
+                        cookies_map[ck_name] = ck_val
+            except Exception:
+                pass
+
+            # Ghé qua trang chủ Douyin lấy thêm __ac_nonce / s_v_web_id khách
+            try:
+                r_home = await client.get(
+                    "https://www.douyin.com/",
+                    headers={"User-Agent": CHROME_UA, "Accept-Language": "zh-CN,zh;q=0.9"},
+                )
+                for ck_name, ck_val in r_home.cookies.items():
+                    if ck_val:
+                        cookies_map[ck_name] = ck_val
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    if not cookies_map:
+        return ""
+
+    exp = int(time.time() + 86400 * 30)
+    lines = ["# Netscape HTTP Cookie File"]
+    for dom in (".douyin.com", ".iesdouyin.com"):
+        for k, v in cookies_map.items():
+            lines.append(f"{dom}\tTRUE\t/\tTRUE\t{exp}\t{k}\t{v}")
+    try:
+        with open(DY_COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        _DY_GUEST_COOKIE_TS = time.time()
+        return DY_COOKIE_FILE
+    except Exception:
+        return ""
 
 
 NODE_READY = bool(shutil.which("node") or shutil.which("nodejs"))
@@ -202,9 +285,9 @@ def find_douyin_item(obj: Any) -> Optional[Dict[str, Any]]:
             if isinstance(vir["item_list"][0], dict):
                 return vir["item_list"][0]
         ad = obj.get("aweme_detail")
-        if isinstance(ad, dict) and ad.get("video"):
+        if isinstance(ad, dict) and (ad.get("video") or ad.get("images")):
             return ad
-        if obj.get("aweme_id") and isinstance(obj.get("video"), dict) and (obj["video"].get("play_addr") or obj["video"].get("bit_rate")):
+        if obj.get("aweme_id") and (isinstance(obj.get("video"), dict) or isinstance(obj.get("images"), list)):
             return obj
         for v in obj.values():
             if isinstance(v, (dict, list)):
@@ -218,6 +301,127 @@ def find_douyin_item(obj: Any) -> Optional[Dict[str, Any]]:
                 if found:
                     return found
     return None
+
+
+def _decode_json_after_marker(html_txt: str, marker_regex: str) -> Optional[Any]:
+    """Đọc chính xác đối tượng JSON bằng raw_decode — không bao giờ trượt vì dấu ';' hay JS phía sau."""
+    m = re.search(marker_regex, html_txt)
+    if not m:
+        return None
+    brace_pos = html_txt.find("{", m.end() - 1)
+    if brace_pos == -1:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(html_txt, brace_pos)
+        return obj
+    except Exception:
+        return None
+
+
+def _extract_video_from_douyin_item(item: Dict[str, Any], aweme_id: str) -> Tuple[str, str, bool]:
+    """
+    Trả về: (video_url, title, is_photo_slide)
+    Hỗ trợ cả play_addr.url_list, bit_rate[*].play_addr (ưu tiên H.264) và play_addr.uri.
+    """
+    title = clean_title(item.get("desc") or "", f"douyin_{aweme_id}")
+    imgs = item.get("images")
+    aweme_type = int(item.get("aweme_type") or 0)
+    video = item.get("video") if isinstance(item.get("video"), dict) else {}
+
+    video_url = ""
+
+    # 1. Ưu tiên bit_rate chuẩn H.264 (is_h265 == 0) độ nét tốt nhất
+    bit_rates = video.get("bit_rate") if isinstance(video.get("bit_rate"), list) else []
+    if bit_rates:
+        def br_score(br: Dict[str, Any]) -> int:
+            if not isinstance(br, dict):
+                return -1
+            pa = br.get("play_addr") or {}
+            ul = pa.get("url_list") or []
+            if not ul:
+                return -1
+            sc = 100 if int(br.get("is_h265") or 0) == 0 else 20
+            sc += min(50, int(pa.get("height") or 0) // 30)
+            return sc
+
+        best_br = max(bit_rates, key=br_score)
+        if br_score(best_br) > 0:
+            ul = (best_br.get("play_addr") or {}).get("url_list") or []
+            for cand in ul:
+                if isinstance(cand, str) and cand.startswith("http") and ".mp3" not in cand.lower():
+                    video_url = cand.replace("/playwm/", "/play/")
+                    break
+
+    # 2. Top-level play_addr.url_list
+    if not video_url:
+        pa = video.get("play_addr") if isinstance(video.get("play_addr"), dict) else {}
+        for cand in (pa.get("url_list") or []):
+            if isinstance(cand, str) and cand.startswith("http") and ".mp3" not in cand.lower():
+                video_url = cand.replace("/playwm/", "/play/")
+                break
+        if not video_url and pa.get("uri"):
+            uri = str(pa["uri"]).strip()
+            if uri and not uri.lower().endswith(".mp3"):
+                video_url = f"https://aweme.snssdk.com/aweme/v1/play/?video_id={quote(uri)}&ratio=720p&line=0"
+
+    # Kiểm tra bài ảnh slide (图文 / aweme_type == 68)
+    is_slide = bool((aweme_type == 68 or (isinstance(imgs, list) and len(imgs) > 0)) and not video_url)
+    return video_url, title, is_slide
+
+
+def _parse_douyin_html(html_txt: str, aweme_id: str) -> Tuple[str, str, bool, str]:
+    """
+    Phân tích HTML trang Douyin (hỗ trợ cả window._ROUTER_DATA lẫn RENDER_DATA và regex dự phòng).
+    Trả về: (video_url, title, is_slide, note)
+    """
+    if not html_txt or len(html_txt) < 200:
+        return "", f"douyin_{aweme_id}", False, "empty_html"
+
+    low_h = html_txt.lower()
+    if "verifycenter" in low_h or "secsdk" in low_h and "play_addr" not in low_h and "_router_data" not in low_h:
+        return "", f"douyin_{aweme_id}", False, "captcha"
+
+    title = f"douyin_{aweme_id}"
+
+    # A. window._ROUTER_DATA (dùng raw_decode chịu được dấu ';')
+    rdata = _decode_json_after_marker(html_txt, r"window\._ROUTER_DATA\s*=\s*\{")
+    if isinstance(rdata, dict):
+        item = find_douyin_item(rdata)
+        if item:
+            vurl, t, is_slide = _extract_video_from_douyin_item(item, aweme_id)
+            if vurl:
+                return vurl, t, False, "router_ok"
+            if is_slide:
+                return "", t, True, "router_slide"
+        return "", title, False, "router_no_item"
+
+    # B. <script id="RENDER_DATA" ...> (URL-encoded JSON)
+    m_render = re.search(r'<script[^>]+id=["\']RENDER_DATA["\'][^>]*>([^<]+)</script>', html_txt, re.I)
+    if m_render:
+        try:
+            decoded_json = json.loads(unquote(m_render.group(1)))
+            item = find_douyin_item(decoded_json)
+            if item:
+                vurl, t, is_slide = _extract_video_from_douyin_item(item, aweme_id)
+                if vurl:
+                    return vurl, t, False, "render_ok"
+                if is_slide:
+                    return "", t, True, "render_slide"
+        except Exception:
+            pass
+
+    # C. Regex dự phòng trên HTML thô
+    m_play = re.search(r'"play_addr"\s*:\s*\{[^{}]*"url_list"\s*:\s*\[\s*"([^"]+)"', html_txt)
+    if m_play:
+        return unescape_url(m_play.group(1)).replace("/playwm/", "/play/"), title, False, "regex_play"
+    m_uri = re.search(r'"play_addr"\s*:\s*\{[^{}]*"uri"\s*:\s*"([a-zA-Z0-9_-]{16,64})"', html_txt)
+    if m_uri:
+        return f"https://aweme.snssdk.com/aweme/v1/play/?video_id={quote(m_uri.group(1))}&ratio=720p&line=0", title, False, "regex_uri"
+    m_vod = re.search(r"https?:(?:\\u002F|\\/|/){2}[^\"'\s<>]+douyinvod\.com[^\"'\s<>]+", html_txt, re.I)
+    if m_vod:
+        return unescape_url(m_vod.group(0)), title, False, "regex_vod"
+
+    return "", title, False, "no_match"
 
 
 def detect_platform(url: str) -> str:
@@ -263,10 +467,15 @@ def extract_douyin_aweme_id(url: str) -> str:
     return ""
 
 
-async def normalize_social_url(raw_url: str) -> Tuple[str, str]:
+async def normalize_social_url(raw_url: str) -> Tuple[str, str, str]:
+    """
+    Trả về: (canonical_url, platform, prefetched_html_if_any)
+    Giữ nguyên HTML từ lần redirect đầu tiên (đặc biệt hữu ích cho v.douyin.com)!
+    """
     url = extract_first_url(raw_url)
     plat = detect_platform(url)
     low = url.lower()
+    prefetched_html = ""
 
     if "ddinstagram.com" in low or "kkinstagram.com" in low:
         url = re.sub(r"https?://(?:www\.)?(?:dd|kk)instagram\.com/", "https://www.instagram.com/", url, flags=re.I)
@@ -306,6 +515,8 @@ async def normalize_social_url(raw_url: str) -> Tuple[str, str]:
                     },
                 )
                 final_u = str(r.url or "").strip()
+                if "douyin" in low:
+                    prefetched_html = r.text or ""
                 if "facebook.com" in final_u.lower() and "next=" in final_u.lower():
                     qs = parse_qs(urlparse(final_u).query)
                     nxt = (qs.get("next") or [""])[0]
@@ -337,13 +548,10 @@ async def normalize_social_url(raw_url: str) -> Tuple[str, str]:
     elif plat == "youtube":
         url = re.sub(r"^https?://(?:m|music)\.youtube\.com/", "https://www.youtube.com/", url, flags=re.I)
 
-    return url, plat
+    return url, plat, prefetched_html
 
 
-async def extract_via_tikwm(url: str, platform: str = "tiktok", aweme_id: str = "") -> Optional[Dict[str, Any]]:
-    """
-    Gọi TikWM có khóa giãn nhịp 1.25s/lượt (tránh tuyệt đối lỗi 1 req/sec của TikWM!).
-    """
+async def extract_via_tikwm(url: str, platform: str = "tiktok", aweme_id: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
     global _LAST_TIKWM_TS
     async with TIKWM_LOCK:
         wait_s = 1.25 - (time.monotonic() - _LAST_TIKWM_TS)
@@ -376,144 +584,161 @@ async def extract_via_tikwm(url: str, platform: str = "tiktok", aweme_id: str = 
                         "referer": "https://www.tiktok.com/" if platform == "tiktok" else "https://www.douyin.com/",
                         "ua": CHROME_UA,
                         "message": f"✅ Đã lấy video {platform.upper()} không logo (Server PA2)!",
-                    }
+                    }, "ok"
+                return None, f"code={rj.get('code')}:{str(rj.get('msg') or '')[:30]}"
+        except Exception as exc:
+            return None, f"err:{str(exc)[:30]}"
+
+
+async def _resolve_snssdk_if_needed(client: httpx.AsyncClient, video_url: str) -> str:
+    if "snssdk.com" in video_url:
+        try:
+            rr = await client.get(video_url, headers={"User-Agent": IPHONE_UA}, follow_redirects=False)
+            loc = rr.headers.get("location")
+            if loc and loc.startswith("http"):
+                return loc
         except Exception:
             pass
-    return None
+    return video_url
 
 
-async def extract_douyin(raw_url: str, canonical_url: str) -> Optional[Dict[str, Any]]:
+async def extract_douyin(raw_url: str, canonical_url: str, prefetched_html: str = "") -> Tuple[Optional[Dict[str, Any]], str, bool]:
     """
-    Khôi phục độ ổn định 100% cho v.douyin.com VÀ xử lý chuẩn link trình duyệt PC (?modal_id=...):
-    - Tầng 1: iesdouyin mobile share + window._ROUTER_DATA
-    - Tầng 2: TikWM có giãn nhịp 1.25s — ưu tiên v.douyin.com (nếu có) rồi tới https://www.douyin.com/video/{id}
-    - Tầng 3: douyin.wtf
+    Trả về: (result_or_none, diag_summary, is_photo_slide)
+    Chạy 5 tầng cho cả link App lẫn link PC:
+    1. Phân tích thẳng HTML đã tải sẵn khi redirect v.douyin.com (nếu có)
+    2. iesdouyin.com/share/video/{id}/ & m.douyin.com/share/video/{id} (raw_decode JSON + RENDER_DATA)
+    3. TikWM (giãn nhịp 1.25s)
+    4. douyin.wtf API
+    5. yt-dlp Douyin kèm cookie khách ẩn danh ttwid tự xin (không cần tài khoản!)
     """
     aweme_id = extract_douyin_aweme_id(canonical_url) or extract_douyin_aweme_id(raw_url)
     clean_pc_url = f"https://www.douyin.com/video/{aweme_id}" if aweme_id else canonical_url
     ies_share_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/" if aweme_id else ""
+    m_share_url = f"https://m.douyin.com/share/video/{aweme_id}" if aweme_id else ""
+    diags: List[str] = [f"id={aweme_id or 'none'}"]
 
     async with httpx.AsyncClient(follow_redirects=True, timeout=16.0) as client:
+        # Tầng 1A: Nếu đã có sẵn HTML từ lượt redirect v.douyin.com -> phân tích ngay!
+        if prefetched_html and aweme_id:
+            vurl, title, is_slide, note = _parse_douyin_html(prefetched_html, aweme_id)
+            diags.append(f"pre={note}")
+            if is_slide:
+                return None, " | ".join(diags), True
+            if vurl:
+                vurl = await _resolve_snssdk_if_needed(client, vurl)
+                print(f"[DOUYIN OK] {' | '.join(diags)}", flush=True)
+                return {
+                    "ok": True,
+                    "platform": "douyin",
+                    "title": title,
+                    "filename": f"douyin_{aweme_id}.mp4",
+                    "videoUrl": vurl,
+                    "referer": "https://www.douyin.com/" if "douyinvod" in vurl else "",
+                    "ua": IPHONE_UA,
+                    "message": "✅ Đã lấy video Douyin không logo (Server PA2)!",
+                }, " | ".join(diags), False
+
+        # Tầng 1B: Gọi iesdouyin & m.douyin mobile share
         if aweme_id:
-            try:
-                r = await client.get(
-                    ies_share_url,
-                    headers={
-                        "User-Agent": IPHONE_UA,
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                        "Accept-Language": "zh-CN,zh;q=0.9",
-                    },
-                )
-                html_txt = r.text
-                title = f"douyin_{aweme_id}"
-                video_url = ""
+            for tag, share_url in (("ies", ies_share_url), ("mdy", m_share_url)):
+                try:
+                    r = await client.get(
+                        share_url,
+                        headers={
+                            "User-Agent": IPHONE_UA,
+                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                            "Accept-Language": "zh-CN,zh;q=0.9",
+                            "Upgrade-Insecure-Requests": "1",
+                        },
+                    )
+                    vurl, title, is_slide, note = _parse_douyin_html(r.text, aweme_id)
+                    diags.append(f"{tag}={r.status_code}/{note}")
+                    if is_slide:
+                        print(f"[DOUYIN SLIDE] {' | '.join(diags)}", flush=True)
+                        return None, " | ".join(diags), True
+                    if vurl:
+                        vurl = await _resolve_snssdk_if_needed(client, vurl)
+                        print(f"[DOUYIN OK] {' | '.join(diags)}", flush=True)
+                        return {
+                            "ok": True,
+                            "platform": "douyin",
+                            "title": title,
+                            "filename": f"douyin_{aweme_id}.mp4",
+                            "videoUrl": vurl,
+                            "referer": "https://www.douyin.com/" if "douyinvod" in vurl else "",
+                            "ua": IPHONE_UA,
+                            "message": "✅ Đã lấy video Douyin không logo (Server PA2)!",
+                        }, " | ".join(diags), False
+                except Exception as exc:
+                    diags.append(f"{tag}=err:{str(exc)[:25]}")
 
-                m_router = re.search(r"window\._ROUTER_DATA\s*=\s*(\{[\s\S]*?\})\s*</script>", html_txt)
-                if m_router:
-                    try:
-                        rdata = json.loads(m_router.group(1))
-                        item = find_douyin_item(rdata)
-                        if item:
-                            if item.get("desc"):
-                                title = clean_title(item["desc"], title)
-                            pa = (item.get("video") or {}).get("play_addr") or {}
-                            ulist = pa.get("url_list") or []
-                            if ulist:
-                                video_url = str(ulist[0]).replace("/playwm/", "/play/")
-                            elif pa.get("uri"):
-                                video_url = f"https://aweme.snssdk.com/aweme/v1/play/?video_id={quote(str(pa['uri']))}&ratio=720p&line=0"
-                    except Exception:
-                        pass
-
-                if not video_url:
-                    m_play = re.search(r'"play_addr"\s*:\s*\{[^{}]*"url_list"\s*:\s*\[\s*"([^"]+)"', html_txt)
-                    if m_play:
-                        video_url = unescape_url(m_play.group(1)).replace("/playwm/", "/play/")
-                if not video_url:
-                    m_uri = re.search(r'"play_addr"\s*:\s*\{[^{}]*"uri"\s*:\s*"([a-zA-Z0-9_-]{16,64})"', html_txt)
-                    if m_uri:
-                        video_url = f"https://aweme.snssdk.com/aweme/v1/play/?video_id={quote(m_uri.group(1))}&ratio=720p&line=0"
-                if not video_url:
-                    m_vod = re.search(r"https?:(?:\\u002F|\\/|/){2}[^\"'\s<>]+douyinvod\.com[^\"'\s<>]+", html_txt, re.I)
-                    if m_vod:
-                        video_url = unescape_url(m_vod.group(0))
-
-                if video_url:
-                    if "snssdk.com" in video_url:
-                        try:
-                            rr = await client.get(video_url, headers={"User-Agent": IPHONE_UA}, follow_redirects=False)
-                            loc = rr.headers.get("location")
-                            if loc and loc.startswith("http"):
-                                video_url = loc
-                        except Exception:
-                            pass
-                    return {
-                        "ok": True,
-                        "platform": "douyin",
-                        "title": title,
-                        "filename": f"douyin_{aweme_id}.mp4",
-                        "videoUrl": video_url,
-                        "referer": "https://www.douyin.com/" if "douyinvod" in video_url else "",
-                        "ua": IPHONE_UA,
-                        "message": "✅ Đã lấy video Douyin không logo (Server PA2)!",
-                    }
-            except Exception:
-                pass
-
-    # Tầng 2: TikWM (có khóa giãn nhịp 1.25s — KHÔNG BAO GIỜ spam rate-limit!)
+    # Tầng 2: TikWM (giãn nhịp 1.25s)
     tikwm_cands: List[str] = []
     if "v.douyin.com" in raw_url.lower():
         tikwm_cands.append(raw_url)
     if clean_pc_url and clean_pc_url not in tikwm_cands:
         tikwm_cands.append(clean_pc_url)
-    if raw_url and raw_url not in tikwm_cands:
-        tikwm_cands.append(raw_url)
-
-    for cand in tikwm_cands[:2]:
-        res_tw = await extract_via_tikwm(cand, platform="douyin", aweme_id=aweme_id)
+    for idx_c, cand in enumerate(tikwm_cands[:2]):
+        res_tw, tw_note = await extract_via_tikwm(cand, platform="douyin", aweme_id=aweme_id)
+        diags.append(f"tw{idx_c}={tw_note}")
         if res_tw:
-            return res_tw
+            print(f"[DOUYIN OK] {' | '.join(diags)}", flush=True)
+            return res_tw, " | ".join(diags), False
 
-    # Tầng 3: douyin.wtf
+    # Tầng 3: douyin.wtf API
     if aweme_id:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=12.0) as client:
-            try:
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=11.0) as client:
                 r_wtf = await client.get(
                     "https://api.douyin.wtf/api/hybrid/video_data",
                     params={"url": clean_pc_url, "minimal": "false"},
                     headers={"User-Agent": CHROME_UA, "Accept": "application/json"},
                 )
+                diags.append(f"wtf={r_wtf.status_code}")
                 if r_wtf.status_code == 200:
                     jw = r_wtf.json()
                     data = jw.get("data") if isinstance(jw, dict) else None
                     if isinstance(data, dict):
-                        pa = (data.get("video") or {}).get("play_addr") or {}
-                        ulist = pa.get("url_list") or []
-                        vurl = str(ulist[0]).replace("/playwm/", "/play/") if ulist else ""
+                        vurl, title, is_slide = _extract_video_from_douyin_item(data, aweme_id)
+                        if is_slide:
+                            print(f"[DOUYIN SLIDE] {' | '.join(diags)}", flush=True)
+                            return None, " | ".join(diags), True
                         if vurl.startswith("http"):
+                            print(f"[DOUYIN OK] {' | '.join(diags)}", flush=True)
                             return {
                                 "ok": True,
                                 "platform": "douyin",
-                                "title": clean_title(data.get("desc", ""), f"douyin_{aweme_id}"),
+                                "title": title,
                                 "filename": f"douyin_{aweme_id}.mp4",
                                 "videoUrl": vurl,
                                 "referer": "https://www.douyin.com/",
                                 "ua": IPHONE_UA,
                                 "message": "✅ Đã lấy video Douyin không logo (Kênh dự phòng)!",
-                            }
-            except Exception:
-                pass
+                            }, " | ".join(diags), False
+        except Exception as exc:
+            diags.append(f"wtf=err:{str(exc)[:25]}")
 
-    return None
+    # Tầng 4: yt-dlp Douyin kèm cookie khách ẩn danh ttwid (không cần đăng nhập!)
+    dy_ck = await ensure_douyin_guest_cookie_file()
+    if dy_ck:
+        extra_dy = {"cookiefile": dy_ck}
+        async with MERGE_SEMAPHORE:
+            res_ydl, err_ydl = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, clean_pc_url, False, extra_dy, 15)
+        if res_ydl and res_ydl.get("ok"):
+            diags.append("ydl=ok")
+            print(f"[DOUYIN OK] {' | '.join(diags)}", flush=True)
+            return res_ydl, " | ".join(diags), False
+        diags.append(f"ydl={err_ydl[:40] if err_ydl else 'fail'}")
+    else:
+        diags.append("ydl=no_guest_ck")
+
+    summary = " | ".join(diags)
+    print(f"[DOUYIN FAIL] {summary}", flush=True)
+    return None, summary, False
 
 
 def _ensure_mobile_compatible_mp4(mp4_path: str) -> str:
-    """
-    Kiểm tra codec thực tế bằng ffprobe:
-    - Nếu đã là H.264 (yuv420p) + AAC (hoặc không có audio) -> giữ nguyên (0 tốn CPU!).
-    - Nếu Facebook/IG/YouTube trả VP9/AV1/HEVC/Opus (điện thoại iPhone Safari không mở được!) ->
-      chuyển mã siêu tốc sang H.264 (yuv420p) + AAC + faststart!
-    """
     try:
         pr = subprocess.run(
             [
@@ -672,7 +897,6 @@ def _download_and_merge_mp4_sync(url: str, extra_opts: Optional[Dict[str, Any]] 
             except Exception:
                 final_mp4 = produced
 
-        # Đảm bảo 100% tương thích iPhone Safari & Android (H.264 yuv420p + AAC)!
         final_mp4 = _ensure_mobile_compatible_mp4(final_mp4)
 
         vid_id = str(info.get("id") or int(time.time()))
@@ -843,7 +1067,7 @@ async def health():
     return {
         "ok": True,
         "service": "2kreup-dl-server",
-        "version": "1.5.4",
+        "version": "1.5.5",
         "node_ready": NODE_READY,
         "yt_cookies_loaded": diag["loaded"],
         "yt_cookie_count": diag["cookie_count"],
@@ -887,18 +1111,23 @@ async def api_extract(request: Request):
     if not raw_url or not raw_url.startswith("http"):
         return JSONResponse({"ok": False, "message": "⚠️ Link video không hợp lệ!"})
 
-    url, plat = await normalize_social_url(raw_url)
+    url, plat, prefetched_html = await normalize_social_url(raw_url)
 
     # 1. Douyin (App & PC mọi dạng)
     if plat == "douyin":
-        res_dy = await extract_douyin(raw_url, url)
+        res_dy, dy_diag, is_slide = await extract_douyin(raw_url, url, prefetched_html)
         if res_dy and res_dy.get("ok"):
             return JSONResponse(res_dy)
-        return JSONResponse({"ok": False, "message": "⚠️ Douyin đang từ chối link này (có thể là ảnh slide, bị xóa hoặc cổng TikWM đang bận — thử bấm lại sau 2 giây)."})
+        if is_slide:
+            return JSONResponse({"ok": False, "message": "⚠️ Link Douyin này là bài đăng ẢNH SLIDE (không phải video MP4)!"})
+        return JSONResponse({
+            "ok": False,
+            "message": f"⚠️ Douyin không trả về luồng video [{dy_diag[:110]}]",
+        })
 
     # 2. TikTok
     if plat == "tiktok":
-        res_tw = await extract_via_tikwm(url, platform="tiktok")
+        res_tw, _ = await extract_via_tikwm(url, platform="tiktok")
         if res_tw and res_tw.get("ok"):
             return JSONResponse(res_tw)
         async with MERGE_SEMAPHORE:
@@ -907,7 +1136,7 @@ async def api_extract(request: Request):
             return JSONResponse(res_ydl)
         return JSONResponse({"ok": False, "message": "⚠️ Không lấy được video TikTok (có thể là bài ảnh slide hoặc riêng tư)."})
 
-    # 3. Facebook Reels/Share & Instagram Reels/Share (luôn chuẩn hóa H.264/AAC mở mượt trên điện thoại!)
+    # 3. Facebook Reels/Share & Instagram Reels/Share (H.264/AAC mở mượt trên điện thoại!)
     if plat in ("facebook", "instagram"):
         async with MERGE_SEMAPHORE:
             res_meta, err_m = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, url, False, None, 18)
