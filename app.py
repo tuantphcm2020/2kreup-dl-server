@@ -1,5 +1,5 @@
 """
-2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.7.4)
+2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.7.5)
 Nâng cấp v1.7:
 1. Gỡ bỏ hoàn toàn toàn bộ mã nguồn tải YouTube cho nhẹ RAM/CPU.
    Nếu nhận link YouTube -> trả thẳng thông báo yêu cầu thêm video MP4 từ máy.
@@ -32,7 +32,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-app = FastAPI(title="2kreup Video Server v1.7.4", version="1.7.4")
+app = FastAPI(title="2kreup Video Server v1.7.5", version="1.7.5")
 
 app.add_middleware(
     CORSMiddleware,
@@ -914,18 +914,27 @@ def _ffprobe_remote_mp4_sync(url: str, referer: str) -> Dict[str, Any]:
     return res
 
 
-def _transcode_url_to_h264_mp4_sync(url: str, referer: str, plat: str, safe_id: str, title: str, tag: str) -> Optional[Dict[str, Any]]:
+def _transcode_url_to_h264_mp4_sync(
+    url: str,
+    referer: str,
+    plat: str,
+    safe_id: str,
+    title: str,
+    tag: str,
+    ua: str = "",
+) -> Optional[Dict[str, Any]]:
     """
-    Dự phòng cuối khi CDN chỉ có bản HEVC/H.265 10-bit: tải về và chuyển chuẩn sang H.264 yuv420p + AAC (tối đa 720p)
-    để phát đủ cả HÌNH lẫn TIẾNG trên Chrome PC, Safari iPhone và Android.
+    Chuyển mã dự phòng sang chuẩn H.264 yuv420p + AAC + faststart (tối đa 720p) khi nguồn là HEVC/H.265/AV1/VP9
+    để phát đủ HÌNH & TIẾNG và xuất video mượt 100% trên mọi trình duyệt (PC, iPhone, Android).
     """
     cleanup_old_tmp_files(600)
     fid = uuid.uuid4().hex[:14]
     out_mp4 = os.path.join(TMP_DL_DIR, f"{fid}.mp4")
-    cmd = [
-        "ffmpeg", "-y",
-        "-user_agent", IPHONE_UA,
-        "-headers", f"Referer: {referer}\r\n",
+    use_ua = ua or (IPHONE_UA if plat in ("shopee", "douyin") else CHROME_UA)
+    cmd = ["ffmpeg", "-y", "-user_agent", use_ua]
+    if referer:
+        cmd += ["-headers", f"Referer: {referer}\r\n"]
+    cmd += [
         "-i", url,
         "-vf", "scale='min(720,iw)':-2",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-pix_fmt", "yuv420p",
@@ -937,6 +946,7 @@ def _transcode_url_to_h264_mp4_sync(url: str, referer: str, plat: str, safe_id: 
         subprocess.run(cmd, capture_output=True, timeout=36)
         if os.path.isfile(out_mp4) and os.path.getsize(out_mp4) > 15000:
             file_key = os.path.basename(out_mp4)
+            plat_label = "Shopee Video KHÔNG LOGO" if plat == "shopee" else f"{plat.upper()} không logo"
             return {
                 "ok": True,
                 "platform": plat,
@@ -947,7 +957,7 @@ def _transcode_url_to_h264_mp4_sync(url: str, referer: str, plat: str, safe_id: 
                 "merged": True,
                 "size": os.path.getsize(out_mp4),
                 "noWatermark": True,
-                "message": f"✅ Đã lấy & chuẩn hóa H.264 Shopee Video KHÔNG LOGO ({tag})!",
+                "message": f"✅ Đã lấy & chuẩn hóa H.264 {plat_label} ({tag})!",
             }
     except Exception:
         pass
@@ -957,6 +967,60 @@ def _transcode_url_to_h264_mp4_sync(url: str, referer: str, plat: str, safe_id: 
     except Exception:
         pass
     return None
+
+
+async def _ensure_remote_video_h264_playable(res: Dict[str, Any], require_audio: bool = False) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Kiểm tra codec thật của videoUrl từ xa bằng ffprobe (~0.6-1.2s, 0 RAM):
+    - Nếu đã là H.264 yuv420p (+ AAC/MP3) -> giữ nguyên tải thẳng cực nhanh.
+    - Nếu là H.265/HEVC/AV1/VP9/10-bit -> tự chuyển chuẩn sang H.264/AAC bằng FFmpeg để không bị mất hình khi xem & xuất!
+    - Nếu `require_audio=True` (dùng cho Facebook HTML) mà luồng không có audio -> báo False để nhảy sang yt-dlp ghép đủ tiếng.
+    """
+    if not res or not res.get("ok"):
+        return res, {}
+    if res.get("localPath") or res.get("merged"):
+        return res, {"ok": True, "browser_playable": True}
+    vurl = str(res.get("videoUrl") or "").strip()
+    if not vurl.startswith("http"):
+        return res, {}
+
+    plat = str(res.get("platform") or "video")
+    referer = str(res.get("referer") or "")
+    ua = str(res.get("ua") or "")
+    pinfo = await asyncio.to_thread(_ffprobe_remote_mp4_sync, vurl, referer)
+    print(
+        f"[CODEC CHECK:{plat.upper()}] ok={pinfo['ok']} v={pinfo['v_codec']}/{pinfo['v_pix']} "
+        f"a={pinfo['a_codec'] or 'none'} {pinfo['width']}x{pinfo['height']} play={pinfo['browser_playable']}",
+        flush=True,
+    )
+
+    if not pinfo.get("ok"):
+        # ffprobe không đọc được từ xa (có thể CDN chặn ffprobe UA) -> giữ nguyên để trình duyệt/proxy thử tải
+        return res, pinfo
+
+    if require_audio and not pinfo.get("a_codec"):
+        # Luồng Facebook video-only (DASH tách riêng hình) -> từ chối để tầng sau ghép đủ hình + tiếng!
+        return None, pinfo
+
+    if pinfo.get("browser_playable"):
+        return res, pinfo
+
+    # Video là HEVC/H.265/VP9/AV1 hoặc 10-bit -> tự chuyển chuẩn sang H.264/AAC!
+    safe_id = re.sub(r"[^A-Za-z0-9]", "", str(res.get("filename") or ""))[:14] or str(int(time.time()))
+    async with MERGE_SEMAPHORE:
+        tc = await asyncio.to_thread(
+            _transcode_url_to_h264_mp4_sync,
+            vurl,
+            referer,
+            plat,
+            safe_id,
+            str(res.get("title") or f"{plat}_{safe_id}"),
+            f"H264:{pinfo.get('v_codec') or 'fix'}",
+            ua,
+        )
+    if tc and tc.get("ok"):
+        return tc, pinfo
+    return res, pinfo
 
 
 async def _probe_shopee_clean_variants(wm_url: str, sv_host: str) -> Tuple[Optional[str], str, bool, str]:
@@ -1674,7 +1738,11 @@ def _parse_fb_html_video(html_txt: str, fallback_title: str = "Facebook Video") 
     if not video_url:
         for m in re.finditer(r'https?:(?:\\u002F|\\/|/){2}video[^"\'<>\s\\]+\.mp4[^"\'<>\s\\]*', html_txt, re.I):
             cand = unescape_url(m.group(0))
-            if cand.startswith("http") and "audio" not in cand.lower():
+            low_c = cand.lower()
+            # Loại trừ các đoạn DASH tách hình/tiếng (chỉ có hình không có tiếng hoặc lỗi seek/xuất)
+            if any(bad in low_c for bad in ("audio", "bytestart=", "byteend=", "dash_", "m3u8", ".mpd")):
+                continue
+            if cand.startswith("http"):
                 video_url = cand
                 break
 
@@ -1930,9 +1998,7 @@ async def extract_facebook_video(raw_url: str, canonical_url: str) -> Tuple[Opti
                 if title and title != best_title:
                     best_title = title
                 if vurl.startswith("http"):
-                    diags.append(f"{tag}=ok")
-                    print(f"[FB OK HTML] {' | '.join(diags)}", flush=True)
-                    return {
+                    cand_fb = {
                         "ok": True,
                         "platform": "facebook",
                         "title": best_title,
@@ -1941,7 +2007,13 @@ async def extract_facebook_video(raw_url: str, canonical_url: str) -> Tuple[Opti
                         "referer": "https://www.facebook.com/",
                         "ua": CHROME_UA,
                         "message": "✅ Đã lấy video Facebook Reels/Video (Server PA2)!",
-                    }, " | ".join(diags)
+                    }
+                    checked_fb, pinfo_fb = await _ensure_remote_video_h264_playable(cand_fb, require_audio=True)
+                    if checked_fb:
+                        diags.append(f"{tag}=ok")
+                        print(f"[FB OK HTML] {' | '.join(diags)}", flush=True)
+                        return checked_fb, " | ".join(diags)
+                    diags.append(f"{tag}=no_audio")
                 diags.append(f"{tag}={r.status_code}")
             except Exception as exc:
                 diags.append(f"{tag}=err:{str(exc)[:14]}")
@@ -1963,12 +2035,355 @@ async def extract_facebook_video(raw_url: str, canonical_url: str) -> Tuple[Opti
     if res_gw and res_gw.get("ok"):
         if best_title and best_title not in ("Facebook Video", f"Facebook Reel {vid_id}") and res_gw.get("title") in ("Facebook Video", f"Facebook Reel {vid_id}"):
             res_gw["title"] = best_title
+        checked_gw, _ = await _ensure_remote_video_h264_playable(res_gw, require_audio=False)
+        final_gw = checked_gw or res_gw
         print(f"[FB OK GW] {' | '.join(diags)}", flush=True)
-        return res_gw, " | ".join(diags)
+        return final_gw, " | ".join(diags)
 
     summary = " | ".join(diags)
     print(f"[FB FAIL] {summary}", flush=True)
     return None, summary
+
+
+# =============================================================================
+# INSTAGRAM REELS / VIDEO / SHARE EXTRACTOR (v1.7.5 — 5 TẦNG VƯỢT CHẶN IP RENDER)
+# =============================================================================
+def _extract_ig_shortcode(url: str) -> Tuple[str, str]:
+    """Trả về (kind, shortcode) ví dụ ('reel', 'DDxxxx') hoặc ('p', 'DDxxxx')."""
+    if not url:
+        return "", ""
+    m = re.search(r"instagram\.com/(?:[^/?#]+/)?(reel|reels|p|tv)/([A-Za-z0-9_-]{6,24})", url, re.I)
+    if m:
+        kind = "reel" if m.group(1).lower() in ("reel", "reels") else m.group(1).lower()
+        return kind, m.group(2)
+    return "", ""
+
+
+def _parse_ig_html_or_json(text: str, fallback_title: str) -> Tuple[str, str, bool]:
+    """Trả về (video_url, title, is_photo_only)."""
+    if not text or len(text) < 80:
+        return "", fallback_title, False
+
+    video_url = ""
+    title = fallback_title
+
+    # 1. Tìm video_url chuẩn trong JSON (embed / GraphQL / page HTML)
+    for pat in (
+        r'"video_url"\s*:\s*"(https?:[^"]+)"',
+        r'\\"video_url\\"\s*:\s*\\"(https?:[^\\"]+)\\"',
+        r'"video_versions"\s*:\s*\[\s*\{[^{}]{0,260}"url"\s*:\s*"(https?:[^"]+)"',
+        r'\\"video_versions\\"\s*:\s*\[\s*\{[^{}]{0,260}\\"url\\"\s*:\s*\\"(https?:[^\\"]+)\\"',
+        r'<meta[^>]+property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+        r'<meta[^>]+content=["\'](https?://[^"\']+)["\'][^>]+property=["\']og:video(?::url|:secure_url)?["\']',
+        r'<video[^>]+src=["\'](https?://[^"\']+)["\']',
+        r'<source[^>]+src=["\'](https?://[^"\']+)["\']',
+    ):
+        m = re.search(pat, text, re.I)
+        if m and m.group(1):
+            cand = unescape_url(m.group(1))
+            if cand.startswith("http") and not any(bad in cand.lower() for bad in (".jpg", ".jpeg", ".png", ".webp", "static.cdninstagram.com/rsrc")):
+                video_url = cand
+                break
+
+    # 2. Tiêu đề / caption
+    for tp in (
+        r'"edge_media_to_caption"\s*:\s*\{\s*"edges"\s*:\s*\[\s*\{\s*"node"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,360})"',
+        r'"caption"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,360})"',
+        r'class="Caption"[^>]*>([\s\S]{3,400}?)</div>',
+        r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+    ):
+        mt = re.search(tp, text, re.I)
+        if mt and mt.group(1):
+            raw_t = re.sub(r"<[^>]+>", " ", mt.group(1))
+            if "\\u" in raw_t or "\\n" in raw_t:
+                try:
+                    raw_t = json.loads('"' + raw_t.replace('"', '\\"') + '"')
+                except Exception:
+                    pass
+            ct = clean_title(raw_t, "")
+            if ct and ct.lower() not in {"instagram", "log in", "login • instagram"}:
+                title = ct
+                break
+
+    is_photo = bool(
+        not video_url
+        and ('"is_video":false' in text.replace(" ", "").lower() or '\\"is_video\\":false' in text.replace(" ", "").lower())
+    )
+    return video_url, title, is_photo
+
+
+async def _extract_ig_via_external_gateways(target_url: str, shortcode: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Chạy SONG SONG các cổng Instagram ngoài IP Render (SaveIG / IGDownloader / SSSInstagram / DDInstagram)."""
+    base_hdrs = {
+        "User-Agent": CHROME_UA,
+        "Accept": "*/*",
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
+    }
+
+    def _pick_ig_mp4_from_html(html_frag: str) -> str:
+        if not html_frag:
+            return ""
+        links = re.findall(r'<a[^>]+href=["\'](https?://[^"\']+)["\'][^>]*>([\s\S]*?)</a>', html_frag, re.I)
+        best_u = ""
+        best_sc = -1
+        for href, inner in links:
+            u = html_lib.unescape(href).strip()
+            low_u = u.lower()
+            txt = re.sub(r"<[^>]+>", " ", inner).lower()
+            if any(b in txt for b in ("photo", "image", "thumbnail", "cover", "mp3", "audio")):
+                continue
+            if any(b in low_u for b in (".jpg", ".jpeg", ".png", ".webp", "saveig.app", "igdownloader.app", "snapinsta.app", "instagram.com", "facebook.com", "t.me/", "javascript:")):
+                continue
+            if not any(ok in low_u for ok in (".mp4", "cdninstagram", "fbcdn", "snapcdn", "dl.", "download", "video", "token=")):
+                if "video" not in txt and "mp4" not in txt and "download" not in txt:
+                    continue
+            sc = 10
+            if "video" in txt or "mp4" in txt:
+                sc += 35
+            if "hd" in txt or "1080" in txt or "720" in txt:
+                sc += 20
+            if "snapcdn" in low_u or "cdninstagram" in low_u or "fbcdn" in low_u or ".mp4" in low_u:
+                sc += 25
+            if sc > best_sc:
+                best_sc = sc
+                best_u = u
+        return best_u
+
+    async def _try_ajax(name: str, endpoints: List[Tuple[str, str]]) -> Tuple[Optional[Dict[str, Any]], str]:
+        for ep, org in endpoints:
+            try:
+                async with httpx.AsyncClient(follow_redirects=True, timeout=9.0) as client:
+                    r = await client.post(
+                        ep,
+                        data={"q": target_url, "t": "media", "lang": "en", "v": "v2"},
+                        headers={
+                            **base_hdrs,
+                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                            "Origin": org,
+                            "Referer": org + "/en",
+                            "X-Requested-With": "XMLHttpRequest",
+                        },
+                    )
+                    if r.status_code != 200:
+                        continue
+                    j = r.json()
+                    html_frag = str(j.get("data") or "")
+                    vurl = _pick_ig_mp4_from_html(html_frag)
+                    if vurl.startswith("http"):
+                        return {
+                            "ok": True,
+                            "platform": "instagram",
+                            "title": f"instagram_{shortcode or int(time.time())}",
+                            "filename": f"ig_{shortcode or int(time.time())}.mp4",
+                            "videoUrl": vurl,
+                            "referer": org + "/",
+                            "ua": CHROME_UA,
+                            "message": f"✅ Đã lấy video Instagram Reels (Kênh {name})!",
+                        }, f"{name}=ok"
+            except Exception:
+                continue
+        return None, f"{name}=fail"
+
+    async def _try_proxy_mirror(name: str, host: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        if not shortcode:
+            return None, f"{name}=no_id"
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=8.0) as client:
+                r = await client.get(
+                    f"https://{host}/reel/{shortcode}",
+                    headers={
+                        "User-Agent": "TelegramBot (like TwitterBot)",
+                        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                    },
+                )
+                ctype = (r.headers.get("content-type") or "").lower()
+                if r.status_code == 200 and "video" in ctype:
+                    return {
+                        "ok": True,
+                        "platform": "instagram",
+                        "title": f"instagram_{shortcode}",
+                        "filename": f"ig_{shortcode}.mp4",
+                        "videoUrl": str(r.url),
+                        "referer": f"https://{host}/",
+                        "ua": CHROME_UA,
+                        "message": f"✅ Đã lấy video Instagram Reels (Kênh {name})!",
+                    }, f"{name}=direct"
+                vurl, title, _ = _parse_ig_html_or_json(r.text or "", f"instagram_{shortcode}")
+                if vurl.startswith("http"):
+                    return {
+                        "ok": True,
+                        "platform": "instagram",
+                        "title": title,
+                        "filename": f"ig_{shortcode}.mp4",
+                        "videoUrl": vurl,
+                        "referer": f"https://{host}/",
+                        "ua": CHROME_UA,
+                        "message": f"✅ Đã lấy video Instagram Reels (Kênh {name})!",
+                    }, f"{name}=ok"
+                return None, f"{name}={r.status_code}"
+        except Exception as exc:
+            return None, f"{name}=err:{str(exc)[:14]}"
+
+    results = await asyncio.gather(
+        _try_ajax("saveig", [("https://v3.saveig.app/api/ajaxSearch", "https://saveig.app"), ("https://saveig.app/api/ajaxSearch", "https://saveig.app")]),
+        _try_ajax("igdl", [("https://v3.igdownloader.app/api/ajaxSearch", "https://igdownloader.app"), ("https://igdownloader.app/api/ajaxSearch", "https://igdownloader.app")]),
+        _try_ajax("snapin", [("https://v3.snapinsta.app/api/ajaxSearch", "https://snapinsta.app")]),
+        _try_proxy_mirror("ddig", "d.ddinstagram.com"),
+        _try_proxy_mirror("kkig", "d.kkinstagram.com"),
+    )
+    notes = []
+    for res, note in results:
+        notes.append(note)
+        if res:
+            return res, note
+    return None, " | ".join(notes)
+
+
+async def extract_instagram_video(raw_url: str, canonical_url: str) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+    """
+    Trích xuất Instagram Reels / Video / Share đa tầng (vượt chặn IP Render):
+    1. Giải link chia sẻ (/share/reel/..., instagr.am/...) lấy shortcode chuẩn.
+    2. Thử trực tiếp /embed/captioned/ + GraphQL ẩn danh (nhanh ~1-2s).
+    3. Thử yt-dlp chuẩn hóa H.264/AAC.
+    4. Chạy SONG SONG 5 cổng ngoài IP Render (SaveIG, IGDownloader, SnapInsta, DDInstagram, KKInstagram).
+    5. Kiểm tra codec H.264/AAC đảm bảo mở & xuất mượt 100%.
+    """
+    diags: List[str] = []
+    cur_url = canonical_url or raw_url
+    kind, shortcode = _extract_ig_shortcode(cur_url)
+    if not shortcode:
+        kind, shortcode = _extract_ig_shortcode(raw_url)
+
+    # Bước 1: Nếu là link instagram.com/share/... chưa ra shortcode -> giải redirect bằng Mobile/Bot UA
+    if not shortcode and "/share/" in cur_url.lower():
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+                for ua_s in (IPHONE_UA, "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"):
+                    r = await client.get(cur_url, headers={"User-Agent": ua_s, "Accept-Language": "vi-VN,vi;q=0.9"})
+                    for cand in (str(r.url or ""), r.text or ""):
+                        k2, sc2 = _extract_ig_shortcode(cand)
+                        if sc2:
+                            kind, shortcode = k2, sc2
+                            cur_url = f"https://www.instagram.com/{kind}/{shortcode}/"
+                            diags.append("share_res=ok")
+                            break
+                    if shortcode:
+                        break
+        except Exception:
+            pass
+
+    diags.append(f"sc={shortcode or 'none'}")
+    best_title = f"instagram_{shortcode}" if shortcode else f"instagram_{int(time.time())}"
+    is_photo_only = False
+
+    # Bước 2: Thử Embed HTML + GraphQL ẩn danh
+    if shortcode:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+            for tag, ep in (
+                ("emb_r", f"https://www.instagram.com/reel/{shortcode}/embed/captioned/"),
+                ("emb_p", f"https://www.instagram.com/p/{shortcode}/embed/captioned/"),
+            ):
+                try:
+                    r = await client.get(
+                        ep,
+                        headers={
+                            "User-Agent": CHROME_UA,
+                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                            "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
+                        },
+                    )
+                    vurl, title, is_ph = _parse_ig_html_or_json(r.text or "", best_title)
+                    if title and title != best_title:
+                        best_title = title
+                    if is_ph:
+                        is_photo_only = True
+                    if vurl.startswith("http"):
+                        diags.append(f"{tag}=ok")
+                        cand_ig = {
+                            "ok": True,
+                            "platform": "instagram",
+                            "title": best_title,
+                            "filename": f"ig_{shortcode}.mp4",
+                            "videoUrl": vurl,
+                            "referer": "https://www.instagram.com/",
+                            "ua": CHROME_UA,
+                            "message": "✅ Đã lấy video Instagram Reels (Server PA2)!",
+                        }
+                        checked, _ = await _ensure_remote_video_h264_playable(cand_ig, require_audio=False)
+                        print(f"[IG OK EMBED] {' | '.join(diags)}", flush=True)
+                        return (checked or cand_ig), " | ".join(diags), False
+                    diags.append(f"{tag}={r.status_code}")
+                except Exception as exc:
+                    diags.append(f"{tag}=err:{str(exc)[:14]}")
+
+            # Thử GraphQL ẩn danh (nhiều IP Render vượt được khi embed bị chặn)
+            try:
+                gql_vars = json.dumps({"shortcode": shortcode, "fetch_tagged_user_count": None, "hoisted_comment_id": None, "hoisted_reply_id": None})
+                r_gql = await client.post(
+                    "https://www.instagram.com/api/graphql",
+                    data={"variables": gql_vars, "doc_id": "10015901848480474", "lsd": "AVqbxe3J_YA"},
+                    headers={
+                        "User-Agent": CHROME_UA,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "X-FB-LSD": "AVqbxe3J_YA",
+                        "X-IG-App-ID": "936619743392459",
+                        "Sec-Fetch-Site": "same-origin",
+                        "Origin": "https://www.instagram.com",
+                        "Referer": f"https://www.instagram.com/reel/{shortcode}/",
+                    },
+                    timeout=9.0,
+                )
+                vurl, title, is_ph = _parse_ig_html_or_json(r_gql.text or "", best_title)
+                if title and title != best_title:
+                    best_title = title
+                if is_ph:
+                    is_photo_only = True
+                if vurl.startswith("http"):
+                    diags.append("gql=ok")
+                    cand_ig = {
+                        "ok": True,
+                        "platform": "instagram",
+                        "title": best_title,
+                        "filename": f"ig_{shortcode}.mp4",
+                        "videoUrl": vurl,
+                        "referer": "https://www.instagram.com/",
+                        "ua": CHROME_UA,
+                        "message": "✅ Đã lấy video Instagram Reels (GraphQL PA2)!",
+                    }
+                    checked, _ = await _ensure_remote_video_h264_playable(cand_ig, require_audio=False)
+                    print(f"[IG OK GQL] {' | '.join(diags)}", flush=True)
+                    return (checked or cand_ig), " | ".join(diags), False
+                diags.append(f"gql={r_gql.status_code}")
+            except Exception as exc:
+                diags.append(f"gql=err:{str(exc)[:14]}")
+
+    if is_photo_only:
+        return None, " | ".join(diags), True
+
+    # Bước 3: Chạy SONG SONG 5 cổng ngoài IP Render (ưu tiên trước yt-dlp vì nhanh hơn & không bị chặn IP AWS!)
+    clean_ig_url = f"https://www.instagram.com/{kind or 'reel'}/{shortcode}/" if shortcode else cur_url
+    res_gw, gw_note = await _extract_ig_via_external_gateways(clean_ig_url, shortcode)
+    diags.append(gw_note)
+    if res_gw and res_gw.get("ok"):
+        if best_title and not best_title.startswith("instagram_"):
+            res_gw["title"] = best_title
+        checked_gw, _ = await _ensure_remote_video_h264_playable(res_gw, require_audio=False)
+        print(f"[IG OK GW] {' | '.join(diags)}", flush=True)
+        return (checked_gw or res_gw), " | ".join(diags), False
+
+    # Bước 4: Dự phòng qua yt-dlp (tự chuẩn hóa H.264/AAC)
+    async with MERGE_SEMAPHORE:
+        res_ydl, err_ydl = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, clean_ig_url, False, None, 15)
+    if res_ydl and res_ydl.get("ok"):
+        diags.append("ydl=ok")
+        print(f"[IG OK YDL] {' | '.join(diags)}", flush=True)
+        return res_ydl, " | ".join(diags), False
+    diags.append(f"ydl={(err_ydl or 'fail')[:45]}")
+
+    summary = " | ".join(diags)
+    print(f"[IG FAIL] {summary}", flush=True)
+    return None, summary, False
 
 
 def _ensure_mobile_compatible_mp4(mp4_path: str) -> str:
@@ -2210,7 +2625,7 @@ async def health():
     return {
         "ok": True,
         "service": "2kreup-dl-server",
-        "version": "1.7.4",
+        "version": "1.7.5",
         "supported": ["shopee", "douyin", "tiktok", "facebook", "instagram"],
         "ytdlp_version": getattr(getattr(yt_dlp, "version", None), "__version__", "?"),
         "dy_custom_cookie": bool(os.environ.get("DY_COOKIES_B64", "").strip()),
@@ -2268,11 +2683,12 @@ async def api_extract(request: Request):
             "message": f"⚠️ Không lấy được video Shopee Video này (kiểm tra link chia sẻ từ mục Shopee Video công khai) [{sp_diag[:200]}]",
         })
 
-    # 2. Douyin (App & PC mọi dạng)
+    # 2. Douyin (App & PC mọi dạng + kiểm tra codec H.264 dự phòng tránh mất hình trên PC/Mobile)
     if plat == "douyin":
         res_dy, dy_diag, is_slide = await extract_douyin(raw_url, url, prefetched_html)
         if res_dy and res_dy.get("ok"):
-            return JSONResponse(res_dy)
+            checked_dy, _ = await _ensure_remote_video_h264_playable(res_dy, require_audio=False)
+            return JSONResponse(checked_dy or res_dy)
         if is_slide:
             return JSONResponse({"ok": False, "message": "⚠️ Link Douyin này là bài đăng ẢNH SLIDE (không phải video MP4)!"})
         return JSONResponse({
@@ -2305,15 +2721,16 @@ async def api_extract(request: Request):
             "message": f"⚠️ Không lấy được video FACEBOOK này (kiểm tra video đặt chế độ Công khai, không thuộc nhóm kín) [{fb_diag[:200]}]",
         })
 
-    # 4B. Instagram Reels/Share (H.264/AAC mở mượt trên điện thoại!)
+    # 4B. Instagram Reels / Video / Share (5 tầng vượt chặn IP Render + chuẩn H.264/AAC)
     if plat == "instagram":
-        async with MERGE_SEMAPHORE:
-            res_meta, err_m = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, url, False, None, 18)
-        if res_meta and res_meta.get("ok"):
-            return JSONResponse(res_meta)
+        res_ig, ig_diag, is_photo = await extract_instagram_video(raw_url, url)
+        if res_ig and res_ig.get("ok"):
+            return JSONResponse(res_ig)
+        if is_photo:
+            return JSONResponse({"ok": False, "message": "⚠️ Link Instagram này là bài đăng ẢNH (không phải video Reels/MP4)!"})
         return JSONResponse({
             "ok": False,
-            "message": "⚠️ Không lấy được video INSTAGRAM này (tài khoản riêng tư hoặc bài đăng ảnh)." + (f" [{err_m[:80]}]" if err_m else ""),
+            "message": f"⚠️ Không lấy được video INSTAGRAM này (tài khoản riêng tư hoặc bài đăng ảnh) [{ig_diag[:200]}]",
         })
 
     # 5. Link khác
