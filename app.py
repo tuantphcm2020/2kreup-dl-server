@@ -1,5 +1,5 @@
 """
-2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.7.3)
+2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.7.4)
 Nâng cấp v1.7:
 1. Gỡ bỏ hoàn toàn toàn bộ mã nguồn tải YouTube cho nhẹ RAM/CPU.
    Nếu nhận link YouTube -> trả thẳng thông báo yêu cầu thêm video MP4 từ máy.
@@ -32,7 +32,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-app = FastAPI(title="2kreup Video Server v1.7.3", version="1.7.3")
+app = FastAPI(title="2kreup Video Server v1.7.4", version="1.7.4")
 
 app.add_middleware(
     CORSMiddleware,
@@ -351,15 +351,24 @@ async def normalize_social_url(raw_url: str) -> Tuple[str, str, str]:
                 final_u = str(r.url or "").strip()
                 if "douyin" in low or plat == "shopee":
                     prefetched_html = r.text or ""
-                if "facebook.com" in final_u.lower() and "next=" in final_u.lower():
-                    qs = parse_qs(urlparse(final_u).query)
-                    nxt = (qs.get("next") or [""])[0]
-                    for _ in range(2):
-                        if "%3A" in nxt or "%2F" in nxt:
-                            nxt = unquote(nxt)
-                    if nxt.startswith("http"):
-                        url = nxt
-                        plat = detect_platform(url)
+                fb_resolved = ""
+                if plat == "facebook" or "facebook.com" in final_u.lower():
+                    for hr in list(r.history) + [r]:
+                        cand_u = hr.headers.get("location") or str(hr.url or "")
+                        if "next=" in cand_u.lower():
+                            qs = parse_qs(urlparse(cand_u).query)
+                            nxt = (qs.get("next") or [""])[0]
+                            for _ in range(2):
+                                if "%3A" in nxt or "%2F" in nxt or "%3a" in nxt or "%2f" in nxt:
+                                    nxt = unquote(nxt)
+                            if nxt.startswith("http") and "login" not in nxt.lower():
+                                fb_resolved = nxt
+                                break
+                        if cand_u.startswith("http") and any(k in cand_u.lower() for k in ("/reel/", "/videos/", "/watch", "story_fbid=")) and "login" not in cand_u.lower():
+                            fb_resolved = cand_u
+                if fb_resolved:
+                    url = fb_resolved
+                    plat = detect_platform(url)
                 elif final_u.startswith("http") and "login" not in final_u.lower():
                     url = final_u
                     plat = detect_platform(url)
@@ -1393,23 +1402,28 @@ async def extract_via_tikwm(url: str, platform: str = "tiktok", aweme_id: str = 
                 )
                 rj = r.json()
                 data = rj.get("data") if isinstance(rj, dict) else None
-                if rj.get("code") == 0 and isinstance(data, dict) and (data.get("play") or data.get("hdplay") or data.get("wmplay")):
-                    vurl = str(data.get("play") or data.get("hdplay") or data.get("wmplay"))
-                    if vurl.startswith("//"):
-                        vurl = "https:" + vurl
-                    elif vurl.startswith("/"):
-                        vurl = "https://www.tikwm.com" + vurl
-                    vid_id = aweme_id or str(data.get("id") or int(time.time()))
-                    return {
-                        "ok": True,
-                        "platform": platform,
-                        "title": clean_title(data.get("title", ""), f"{platform}_{vid_id}"),
-                        "filename": f"{platform}_{vid_id}.mp4",
-                        "videoUrl": vurl,
-                        "referer": "https://www.tiktok.com/" if platform == "tiktok" else "https://www.douyin.com/",
-                        "ua": CHROME_UA,
-                        "message": f"✅ Đã lấy video {platform.upper()} không logo (Server PA2)!",
-                    }, "ok"
+                if rj.get("code") == 0 and isinstance(data, dict):
+                    imgs = data.get("images")
+                    raw_play = str(data.get("play") or data.get("hdplay") or data.get("wmplay") or "")
+                    if (isinstance(imgs, list) and len(imgs) > 0) or ".mp3" in raw_play.lower():
+                        return None, "slide"
+                    if raw_play:
+                        vurl = raw_play
+                        if vurl.startswith("//"):
+                            vurl = "https:" + vurl
+                        elif vurl.startswith("/"):
+                            vurl = "https://www.tikwm.com" + vurl
+                        vid_id = aweme_id or str(data.get("id") or int(time.time()))
+                        return {
+                            "ok": True,
+                            "platform": platform,
+                            "title": clean_title(data.get("title", ""), f"{platform}_{vid_id}"),
+                            "filename": f"{platform}_{vid_id}.mp4",
+                            "videoUrl": vurl,
+                            "referer": "https://www.tiktok.com/" if platform == "tiktok" else "https://www.douyin.com/",
+                            "ua": CHROME_UA,
+                            "message": f"✅ Đã lấy video {platform.upper()} không logo (Server PA2)!",
+                        }, "ok"
                 return None, f"c{rj.get('code')}"
         except Exception as exc:
             return None, f"err:{str(exc)[:20]}"
@@ -1611,6 +1625,350 @@ async def extract_douyin(raw_url: str, canonical_url: str, prefetched_html: str 
     summary = " | ".join(diags)
     print(f"[DOUYIN FAIL] {summary}", flush=True)
     return None, summary, False
+
+
+# =============================================================================
+# FACEBOOK REELS / VIDEO / SHARE EXTRACTOR (v1.7.4 — 4 TẦNG VƯỢT CHẶN IP RENDER)
+# =============================================================================
+def _extract_fb_video_id(url: str) -> str:
+    if not url:
+        return ""
+    for pat in (
+        r"/(?:reel|reels|videos?)/(\d{8,24})",
+        r"[?&](?:v|story_fbid|video_id)=(\d{8,24})",
+        r"/posts/(\d{8,24})",
+    ):
+        m = re.search(pat, url, re.I)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _parse_fb_html_video(html_txt: str, fallback_title: str = "Facebook Video") -> Tuple[str, str]:
+    if not html_txt or len(html_txt) < 200:
+        return "", fallback_title
+
+    video_url = ""
+    for pat in (
+        r'"browser_native_hd_url"\s*:\s*"([^"]+)"',
+        r'"browser_native_sd_url"\s*:\s*"([^"]+)"',
+        r'"playable_url_quality_hd"\s*:\s*"([^"]+)"',
+        r'"playable_url"\s*:\s*"([^"]+)"',
+        r'"progressive_url"\s*:\s*"([^"]+)"',
+        r'"hd_src_no_ratelimit"\s*:\s*"([^"]+)"',
+        r'"hd_src"\s*:\s*"([^"]+)"',
+        r'"sd_src_no_ratelimit"\s*:\s*"([^"]+)"',
+        r'"sd_src"\s*:\s*"([^"]+)"',
+        r'\\"browser_native_hd_url\\"\s*:\s*\\"([^\\"]+)\\"',
+        r'\\"browser_native_sd_url\\"\s*:\s*\\"([^\\"]+)\\"',
+        r'\\"playable_url_quality_hd\\"\s*:\s*\\"([^\\"]+)\\"',
+        r'\\"playable_url\\"\s*:\s*\\"([^\\"]+)\\"',
+    ):
+        m = re.search(pat, html_txt)
+        if m and m.group(1):
+            cand = unescape_url(m.group(1))
+            if cand.startswith("http") and "fbcdn" in cand.lower():
+                video_url = cand
+                break
+
+    if not video_url:
+        for m in re.finditer(r'https?:(?:\\u002F|\\/|/){2}video[^"\'<>\s\\]+\.mp4[^"\'<>\s\\]*', html_txt, re.I):
+            cand = unescape_url(m.group(0))
+            if cand.startswith("http") and "audio" not in cand.lower():
+                video_url = cand
+                break
+
+    title = fallback_title
+    for tp in (
+        r'"creation_story"\s*:\s*\{[^{}]{0,500}"message"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,360})"',
+        r'"message"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,360})"',
+        r'"reel_caption"\s*:\s*"((?:[^"\\]|\\.){2,260})"',
+        r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<title[^>]*>([^<]+)</title>',
+    ):
+        mt = re.search(tp, html_txt, re.I)
+        if mt and mt.group(1):
+            raw_t = mt.group(1)
+            if "\\u" in raw_t or "\\n" in raw_t:
+                try:
+                    raw_t = json.loads('"' + raw_t.replace('"', '\\"') + '"')
+                except Exception:
+                    pass
+            ct = clean_title(raw_t, "")
+            if ct and ct.lower() not in {"log in or sign up to view", "đăng nhập hoặc đăng ký để xem", "error"}:
+                title = ct
+                break
+
+    return video_url, title
+
+
+async def _extract_fb_via_external_gateways(target_url: str, vid_id: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Chạy SONG SONG các cổng bóc tách Facebook ngoài IP Render (vượt chặn IP AWS 100%)."""
+    base_hdrs = {
+        "User-Agent": CHROME_UA,
+        "Accept": "*/*",
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
+    }
+
+    def _pick_best_mp4_link(html_frag: str) -> Tuple[str, str]:
+        if not html_frag:
+            return "", ""
+        title = ""
+        m_t = re.search(r"<h3[^>]*>([\s\S]*?)</h3>", html_frag, re.I)
+        if m_t:
+            title = clean_title(re.sub(r"<[^>]+>", " ", m_t.group(1)), "")
+
+        links = re.findall(r'<a[^>]+href=["\'](https?://[^"\']+)["\'][^>]*>([\s\S]*?)</a>', html_frag, re.I)
+        best_u = ""
+        best_sc = -1
+        for href, inner in links:
+            u = html_lib.unescape(href).strip()
+            low_u = u.lower()
+            txt = re.sub(r"<[^>]+>", " ", inner).lower()
+            if any(b in txt for b in ("mp3", "audio", "render", "convert")):
+                continue
+            if any(b in low_u for b in (".mp3", "fdownloader.net", "getmyfb.com", "fdown.net", "facebook.com", "twitter.com", "instagram.com", "t.me/", "javascript:")):
+                continue
+            if not any(ok in low_u for ok in ("fbcdn", ".mp4", "snapcdn", "dl.", "cdn", "download", "video")):
+                if "hd" not in txt and "sd" not in txt and "720" not in txt and "download" not in txt:
+                    continue
+            sc = 10
+            if "720" in txt or "hd" in txt:
+                sc += 35
+            elif "1080" in txt:
+                sc += 30
+            elif "sd" in txt or "360" in txt:
+                sc += 15
+            if "fbcdn" in low_u or "snapcdn" in low_u or ".mp4" in low_u:
+                sc += 25
+            if sc > best_sc:
+                best_sc = sc
+                best_u = u
+        return best_u, title
+
+    async def _try_fdownloader() -> Tuple[Optional[Dict[str, Any]], str]:
+        for ep, org in (
+            ("https://v3.fdownloader.net/api/ajaxSearch", "https://fdownloader.net"),
+            ("https://fdownloader.net/api/ajaxSearch", "https://fdownloader.net"),
+        ):
+            try:
+                async with httpx.AsyncClient(follow_redirects=True, timeout=9.0) as client:
+                    r = await client.post(
+                        ep,
+                        data={"q": target_url, "lang": "en", "web": "fdownloader.net", "v": "v2", "w": ""},
+                        headers={
+                            **base_hdrs,
+                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                            "Origin": org,
+                            "Referer": org + "/en",
+                            "X-Requested-With": "XMLHttpRequest",
+                        },
+                    )
+                    if r.status_code != 200:
+                        continue
+                    j = r.json()
+                    html_frag = str(j.get("data") or "")
+                    vurl, title = _pick_best_mp4_link(html_frag)
+                    if vurl.startswith("http"):
+                        return {
+                            "ok": True,
+                            "platform": "facebook",
+                            "title": title or (f"Facebook Reel {vid_id}" if vid_id else "Facebook Video"),
+                            "filename": f"fb_{vid_id or int(time.time())}.mp4",
+                            "videoUrl": vurl,
+                            "referer": "https://www.facebook.com/",
+                            "ua": CHROME_UA,
+                            "message": "✅ Đã lấy video Facebook (Kênh FDownloader)!",
+                        }, "fdl=ok"
+            except Exception:
+                continue
+        return None, "fdl=fail"
+
+    async def _try_getmyfb() -> Tuple[Optional[Dict[str, Any]], str]:
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=9.0) as client:
+                r = await client.post(
+                    "https://getmyfb.com/process",
+                    data={"id": target_url, "locale": "en"},
+                    headers={
+                        **base_hdrs,
+                        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                        "Origin": "https://getmyfb.com",
+                        "Referer": "https://getmyfb.com/",
+                        "HX-Request": "true",
+                        "HX-Target": "target",
+                    },
+                )
+                if r.status_code != 200:
+                    return None, f"gmf={r.status_code}"
+                vurl, title = _pick_best_mp4_link(r.text or "")
+                if vurl.startswith("http"):
+                    return {
+                        "ok": True,
+                        "platform": "facebook",
+                        "title": title or (f"Facebook Reel {vid_id}" if vid_id else "Facebook Video"),
+                        "filename": f"fb_{vid_id or int(time.time())}.mp4",
+                        "videoUrl": vurl,
+                        "referer": "https://www.facebook.com/",
+                        "ua": CHROME_UA,
+                        "message": "✅ Đã lấy video Facebook (Kênh GetMyFB)!",
+                    }, "gmf=ok"
+                return None, "gmf=no_mp4"
+        except Exception as exc:
+            return None, f"gmf=err:{str(exc)[:14]}"
+
+    async def _try_fdown() -> Tuple[Optional[Dict[str, Any]], str]:
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=9.0) as client:
+                r = await client.post(
+                    "https://fdown.net/download.php",
+                    data={"URLz": target_url},
+                    headers={
+                        **base_hdrs,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Origin": "https://fdown.net",
+                        "Referer": "https://fdown.net/",
+                    },
+                )
+                if r.status_code != 200:
+                    return None, f"fdn={r.status_code}"
+                txt = r.text or ""
+                vurl = ""
+                for pat in (r'id=["\']hdlink["\'][^>]+href=["\'](https?://[^"\']+)["\']', r'id=["\']sdlink["\'][^>]+href=["\'](https?://[^"\']+)["\']', r'href=["\'](https?://[^"\']+)["\'][^>]+id=["\']hdlink["\']', r'href=["\'](https?://[^"\']+)["\'][^>]+id=["\']sdlink["\']'):
+                    m = re.search(pat, txt, re.I)
+                    if m:
+                        vurl = html_lib.unescape(m.group(1)).strip()
+                        break
+                if vurl.startswith("http"):
+                    return {
+                        "ok": True,
+                        "platform": "facebook",
+                        "title": f"Facebook Reel {vid_id}" if vid_id else "Facebook Video",
+                        "filename": f"fb_{vid_id or int(time.time())}.mp4",
+                        "videoUrl": vurl,
+                        "referer": "https://www.facebook.com/",
+                        "ua": CHROME_UA,
+                        "message": "✅ Đã lấy video Facebook (Kênh FDown)!",
+                    }, "fdn=ok"
+                return None, "fdn=no_mp4"
+        except Exception as exc:
+            return None, f"fdn=err:{str(exc)[:14]}"
+
+    results = await asyncio.gather(_try_fdownloader(), _try_getmyfb(), _try_fdown())
+    notes = []
+    for res, note in results:
+        notes.append(note)
+        if res:
+            return res, note
+    return None, " | ".join(notes)
+
+
+async def extract_facebook_video(raw_url: str, canonical_url: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """
+    Trích xuất Facebook Reels / Video / Share đa tầng (ổn định trên Render Free):
+    1. Giải link chia sẻ (share/r, share/v, fb.watch, m.facebook) để lấy ID video chuẩn.
+    2. Bóc HTML trực tiếp (trang gốc + plugins/video.php + watch/?v=ID) cực nhanh (< 3s).
+    3. Gọi song song các cổng ngoài IP Render (FDownloader, GetMyFB, FDown) để vượt chặn IP AWS.
+    4. Dự phòng bằng yt-dlp tải & chuẩn hóa H.264/AAC qua FFmpeg.
+    """
+    diags: List[str] = []
+    cur_url = canonical_url or raw_url
+    vid_id = _extract_fb_video_id(cur_url) or _extract_fb_video_id(raw_url)
+    nav_headers = {
+        "User-Agent": CHROME_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+    }
+
+    # Bước 1: Nếu là link share/r, share/v hoặc fb.watch chưa ra ID -> giải thêm 1 lượt với facebookexternalhit để lấy og:url thật
+    if not vid_id and any(k in cur_url.lower() for k in ("/share/", "fb.watch", "fb.me")):
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+                r_ext = await client.get(
+                    cur_url,
+                    headers={"User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)", "Accept-Language": "vi-VN,vi;q=0.9"},
+                )
+                for cand in (str(r_ext.url or ""), r_ext.text or ""):
+                    m_og = re.search(r'https?://(?:www\.|m\.)?facebook\.com/(?:reel|reels|videos?|watch)[^"\'\s<>]+', cand, re.I)
+                    if m_og:
+                        found_u = unescape_url(m_og.group(0))
+                        found_id = _extract_fb_video_id(found_u)
+                        if found_id:
+                            vid_id = found_id
+                            cur_url = f"https://www.facebook.com/reel/{vid_id}/" if "/reel" in found_u.lower() else f"https://www.facebook.com/watch/?v={vid_id}"
+                            diags.append("ext_id=ok")
+                            break
+        except Exception:
+            pass
+
+    diags.append(f"id={vid_id or 'none'}")
+    clean_candidates = [cur_url]
+    if vid_id:
+        for cu in (f"https://www.facebook.com/reel/{vid_id}/", f"https://www.facebook.com/watch/?v={vid_id}"):
+            if cu not in clean_candidates:
+                clean_candidates.append(cu)
+
+    # Bước 2: Quét HTML trực tiếp (trang gốc + plugins/video.php + watch) — trả về MP4 H.264 ngay trong 1-3 giây!
+    best_title = f"Facebook Reel {vid_id}" if vid_id else "Facebook Video"
+    async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+        html_targets = [
+            ("pg", clean_candidates[0]),
+            ("plug", "https://www.facebook.com/plugins/video.php?href=" + quote(clean_candidates[0].split("?")[0], safe="") + "&show_text=1&width=560"),
+        ]
+        if vid_id:
+            html_targets.append(("watch", f"https://www.facebook.com/watch/?v={vid_id}"))
+
+        for tag, hu in html_targets:
+            try:
+                r = await client.get(hu, headers=nav_headers)
+                vurl, title = _parse_fb_html_video(r.text or "", best_title)
+                if title and title != best_title:
+                    best_title = title
+                if vurl.startswith("http"):
+                    diags.append(f"{tag}=ok")
+                    print(f"[FB OK HTML] {' | '.join(diags)}", flush=True)
+                    return {
+                        "ok": True,
+                        "platform": "facebook",
+                        "title": best_title,
+                        "filename": f"fb_{vid_id or int(time.time())}.mp4",
+                        "videoUrl": vurl,
+                        "referer": "https://www.facebook.com/",
+                        "ua": CHROME_UA,
+                        "message": "✅ Đã lấy video Facebook Reels/Video (Server PA2)!",
+                    }, " | ".join(diags)
+                diags.append(f"{tag}={r.status_code}")
+            except Exception as exc:
+                diags.append(f"{tag}=err:{str(exc)[:14]}")
+
+    # Bước 3: Thử yt-dlp (tự ghép H.264/AAC chuẩn mobile nếu có DASH)
+    ydl_target = clean_candidates[0]
+    async with MERGE_SEMAPHORE:
+        res_ydl, err_ydl = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, ydl_target, False, None, 15)
+    if res_ydl and res_ydl.get("ok"):
+        diags.append("ydl=ok")
+        print(f"[FB OK YDL] {' | '.join(diags)}", flush=True)
+        return res_ydl, " | ".join(diags)
+    diags.append(f"ydl={(err_ydl or 'fail')[:45]}")
+
+    # Bước 4: Chạy SONG SONG các cổng ngoài IP Render (FDownloader, GetMyFB, FDown)
+    gw_url = raw_url if "/share/" in raw_url.lower() or "fb.watch" in raw_url.lower() else clean_candidates[0]
+    res_gw, gw_note = await _extract_fb_via_external_gateways(gw_url, vid_id)
+    diags.append(gw_note)
+    if res_gw and res_gw.get("ok"):
+        if best_title and best_title not in ("Facebook Video", f"Facebook Reel {vid_id}") and res_gw.get("title") in ("Facebook Video", f"Facebook Reel {vid_id}"):
+            res_gw["title"] = best_title
+        print(f"[FB OK GW] {' | '.join(diags)}", flush=True)
+        return res_gw, " | ".join(diags)
+
+    summary = " | ".join(diags)
+    print(f"[FB FAIL] {summary}", flush=True)
+    return None, summary
 
 
 def _ensure_mobile_compatible_mp4(mp4_path: str) -> str:
@@ -1852,7 +2210,7 @@ async def health():
     return {
         "ok": True,
         "service": "2kreup-dl-server",
-        "version": "1.7.3",
+        "version": "1.7.4",
         "supported": ["shopee", "douyin", "tiktok", "facebook", "instagram"],
         "ytdlp_version": getattr(getattr(yt_dlp, "version", None), "__version__", "?"),
         "dy_custom_cookie": bool(os.environ.get("DY_COOKIES_B64", "").strip()),
@@ -1922,26 +2280,40 @@ async def api_extract(request: Request):
             "message": f"⚠️ Douyin không trả về video [{dy_diag[:240]}]",
         })
 
-    # 3. TikTok
+    # 3. TikTok (tự chặn bài ảnh slide .mp3)
     if plat == "tiktok":
-        res_tw, _ = await extract_via_tikwm(url, platform="tiktok")
+        if "/photo/" in url.lower():
+            return JSONResponse({"ok": False, "message": "⚠️ Link TikTok này là bài đăng ẢNH SLIDE (không phải video MP4)!"})
+        res_tw, tw_note = await extract_via_tikwm(url, platform="tiktok")
         if res_tw and res_tw.get("ok"):
             return JSONResponse(res_tw)
+        if tw_note == "slide":
+            return JSONResponse({"ok": False, "message": "⚠️ Link TikTok này là bài đăng ẢNH SLIDE (không phải video MP4)!"})
         async with MERGE_SEMAPHORE:
             res_ydl, _ = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, url, False, None, 16)
         if res_ydl and res_ydl.get("ok"):
             return JSONResponse(res_ydl)
         return JSONResponse({"ok": False, "message": "⚠️ Không lấy được video TikTok (có thể là bài ảnh slide hoặc riêng tư)."})
 
-    # 4. Facebook Reels/Share & Instagram Reels/Share (H.264/AAC mở mượt trên điện thoại!)
-    if plat in ("facebook", "instagram"):
+    # 4A. Facebook Reels / Video / Share (4 tầng vượt chặn IP Render)
+    if plat == "facebook":
+        res_fb, fb_diag = await extract_facebook_video(raw_url, url)
+        if res_fb and res_fb.get("ok"):
+            return JSONResponse(res_fb)
+        return JSONResponse({
+            "ok": False,
+            "message": f"⚠️ Không lấy được video FACEBOOK này (kiểm tra video đặt chế độ Công khai, không thuộc nhóm kín) [{fb_diag[:200]}]",
+        })
+
+    # 4B. Instagram Reels/Share (H.264/AAC mở mượt trên điện thoại!)
+    if plat == "instagram":
         async with MERGE_SEMAPHORE:
             res_meta, err_m = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, url, False, None, 18)
         if res_meta and res_meta.get("ok"):
             return JSONResponse(res_meta)
         return JSONResponse({
             "ok": False,
-            "message": f"⚠️ Không lấy được video {plat.upper()} này (riêng tư / nhóm kín hoặc bị chặn)." + (f" [{err_m[:70]}]" if err_m else ""),
+            "message": "⚠️ Không lấy được video INSTAGRAM này (tài khoản riêng tư hoặc bài đăng ảnh)." + (f" [{err_m[:80]}]" if err_m else ""),
         })
 
     # 5. Link khác
