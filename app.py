@@ -1,5 +1,5 @@
 """
-2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.7.6)
+2kreup Video Extractor Server (PA2 — Render.com / Docker miễn phí v1.7.7)
 Nâng cấp v1.7:
 1. Gỡ bỏ hoàn toàn toàn bộ mã nguồn tải YouTube cho nhẹ RAM/CPU.
    Nếu nhận link YouTube -> trả thẳng thông báo yêu cầu thêm video MP4 từ máy.
@@ -32,7 +32,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-app = FastAPI(title="2kreup Video Server v1.7.6", version="1.7.6")
+app = FastAPI(title="2kreup Video Server v1.7.7", version="1.7.7")
 
 app.add_middleware(
     CORSMiddleware,
@@ -219,15 +219,66 @@ def extract_first_url(raw: str) -> str:
     return re.sub(r"[.,;!?)\]}。！，；？、》】]+$", "", m.group(0)).strip()
 
 
+def _decode_json_str(raw: str) -> str:
+    s = str(raw or "")
+    if not s:
+        return ""
+    if "\\u" in s or "\\n" in s or "\\r" in s or '\\"' in s or "\\/" in s:
+        try:
+            # Escape only unescaped quotes so existing \" stays valid JSON
+            safe = re.sub(r'(?<!\\)"', r'\"', s)
+            return json.loads('"' + safe + '"')
+        except Exception:
+            s = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), s)
+            s = s.replace("\\n", " ").replace("\\r", " ").replace('\\"', '"').replace("\\/", "/")
+    return s
+
+
+def _is_generic_title(title: str) -> bool:
+    t = (title or "").strip()
+    if len(t) < 2:
+        return True
+    low = t.lower()
+    if re.match(r"^(?:facebook\s+(?:reel|video)(?:\s+\d+)?|fb_\d+|ig_[a-z0-9_-]+|instagram_[a-z0-9_-]+|douyin_\d+|tiktok_\d+|shopee_[a-z0-9_-]+|video(?:_\d+)?)$", low):
+        return True
+    if re.match(r"^video\s+by\s+@?[a-z0-9._-]+$", low):
+        return True
+    if any(bad in low for bad in (
+        "log in or sign up", "đăng nhập hoặc đăng ký", "log in to facebook",
+        "you must log in", "bạn phải đăng nhập", "see posts, photos and more",
+        "content not found", "page not found", "không tìm thấy trang",
+        "instagram photo or video", "login • instagram", "create an account or log in",
+        "check out my video on shopee",
+    )):
+        return True
+    return low in {"facebook", "watch", "reels", "video", "log in", "sign up", "error", "instagram", "tiktok", "douyin", "shopee", "shopee video", "facebook watch", "facebook reels"}
+
+
 def clean_title(raw: str, fallback: str = "video") -> str:
-    t = html_lib.unescape(str(raw or "")).replace("\n", " ").replace("\r", " ")
+    s = _decode_json_str(str(raw or ""))
+    t = html_lib.unescape(s).replace("\n", " ").replace("\r", " ")
     t = re.sub(r"\s+", " ", t).strip()
-    t = re.sub(r"^[\d.,]+[KMBkmb]?\s+(?:views?|lượt xem|reactions?|lượt thích)[^|]*\|\s*", "", t, flags=re.I)
-    t = re.sub(r"\s*[|•·\-–]\s*(?:Facebook|Reels|Watch|TikTok|Instagram|Shopee(?:\s+Video)?|抖音).*$", "", t, flags=re.I).strip()
-    if len(t) < 2 or t.lower() in {
-        "facebook", "watch", "reels", "video", "log in", "douyin", "tiktok",
-        "shopee", "shopee video", "check out my video on shopee video",
-    }:
+    # Bỏ tiền tố số lượt xem / cảm xúc trên Facebook Reels (VD: "15K views · 234 reactions | Tiêu đề | Tên Trang")
+    t = re.sub(
+        r"^[\d.,]+[KMBkmbTt]?\s+(?:views?|lượt xem|reactions?|lượt thích|cảm xúc|likes?|comments?|bình luận|shares?|lượt chia sẻ)[^|]*\|\s*",
+        "",
+        t,
+        flags=re.I,
+    )
+    # Bỏ tiền tố Instagram og:description / og:title:
+    # VD: '12K likes, 45 comments - user on December 10, 2026: "Tiêu đề thật"' hoặc 'User on Instagram: "Tiêu đề thật"'
+    m_ig_q = re.match(
+        r'^(?:[\d.,]+[KMBkmb]?\s+likes?,?\s*[\d.,]*[KMBkmb]?\s*(?:comments?)?\s*[-–]\s*)?[^:]{1,90}?\s+on\s+(?:Instagram|[A-Z][a-z]+\s+\d{1,2},\s*\d{4})\s*:\s*["“]?([\s\S]+?)["”]?\s*\.?$',
+        t,
+        flags=re.I,
+    )
+    if m_ig_q and len(m_ig_q.group(1).strip()) >= 2:
+        t = m_ig_q.group(1).strip()
+
+    t = re.sub(r"\s*[|•·\-–]\s*(?:Facebook|Reels|Watch|TikTok|Instagram|Shopee(?:\s+Video)?|抖音|Meta).*$", "", t, flags=re.I).strip()
+    t = re.sub(r"\s+on\s+(?:Reels|Facebook|Instagram)$", "", t, flags=re.I).strip()
+    t = t.strip(' "“”\'')
+    if _is_generic_title(t):
         return fallback
     return t[:180]
 
@@ -679,10 +730,13 @@ def _parse_shopee_html(html_txt: str, fallback_id: str) -> Tuple[str, str, bool,
                 is_wm = _is_shopee_watermark_url(u) or (uk in wm_url_keys)
                 candidates.append((sc, u, is_wm, "og:video"))
 
-    # Tiêu đề từ meta / title
+    # Tiêu đề từ meta / title (hỗ trợ cả 2 thứ tự thuộc tính property/content)
     for t_pat in (
         r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:description["\']',
+        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
         r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']',
         r'<title[^>]*>([^<]+)</title>',
     ):
         m_t = re.search(t_pat, html_txt, re.I)
@@ -1396,6 +1450,20 @@ def _parse_douyin_html(html_txt: str, aweme_id: str) -> Tuple[str, str, bool, st
         except Exception:
             pass
 
+    # Bóc tiêu đề dự phòng từ JSON desc / meta nếu rơi vào nhánh regex
+    for dy_tp in (
+        r'"desc"\s*:\s*"((?:[^"\\]|\\.){2,300})"',
+        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<title[^>]*>([^<]+)</title>',
+    ):
+        m_dt = re.search(dy_tp, html_txt, re.I)
+        if m_dt and m_dt.group(1):
+            ct_dy = clean_title(m_dt.group(1), "")
+            if ct_dy:
+                title = ct_dy
+                break
+
     m_play = re.search(r'"play_addr"\s*:\s*\{[^{}]*"url_list"\s*:\s*\[\s*"([^"]+)"', html_txt)
     if m_play:
         return unescape_url(m_play.group(1)).replace("/playwm/", "/play/"), title, False, "regex_play"
@@ -1748,27 +1816,66 @@ def _parse_fb_html_video(html_txt: str, fallback_title: str = "Facebook Video") 
 
     title = fallback_title
     for tp in (
-        r'"creation_story"\s*:\s*\{[^{}]{0,500}"message"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,360})"',
-        r'"message"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,360})"',
-        r'"reel_caption"\s*:\s*"((?:[^"\\]|\\.){2,260})"',
+        r'"creation_story"\s*:\s*\{[^{}]{0,600}"message"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,400})"',
+        r'"savable_description"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,360})"',
+        r'"message"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,400})"',
+        r'"reel_caption"\s*:\s*"((?:[^"\\]|\\.){2,300})"',
+        r'"video_title"\s*:\s*"((?:[^"\\]|\\.){2,300})"',
+        r'"title"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,300})"',
         r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:description["\']',
+        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']description["\']',
         r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']',
+        r'<meta[^>]+name=["\']twitter:title["\'][^>]+content=["\']([^"\']+)["\']',
         r'<title[^>]*>([^<]+)</title>',
     ):
         mt = re.search(tp, html_txt, re.I)
         if mt and mt.group(1):
-            raw_t = mt.group(1)
-            if "\\u" in raw_t or "\\n" in raw_t:
-                try:
-                    raw_t = json.loads('"' + raw_t.replace('"', '\\"') + '"')
-                except Exception:
-                    pass
-            ct = clean_title(raw_t, "")
-            if ct and ct.lower() not in {"log in or sign up to view", "đăng nhập hoặc đăng ký để xem", "error"}:
+            ct = clean_title(mt.group(1), "")
+            if ct and not _is_generic_title(ct):
                 title = ct
                 break
 
     return video_url, title
+
+
+async def _fetch_fb_og_title(candidate_urls: List[str]) -> str:
+    """Lấy tiêu đề thật của Facebook Reels/Video qua Crawler UA (facebookexternalhit/1.1) & plugins/video.php."""
+    seen: Set[str] = set()
+    targets: List[str] = []
+    for u in candidate_urls:
+        u_clean = (u or "").strip()
+        if u_clean.startswith("http") and u_clean not in seen:
+            seen.add(u_clean)
+            targets.append(u_clean)
+    if not targets:
+        return ""
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=7.5) as client:
+        for u in targets[:3]:
+            for hdrs in (
+                {"User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)", "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8"},
+                {"User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)", "Accept-Language": "vi-VN,vi;q=0.9"},
+            ):
+                try:
+                    r = await client.get(u, headers=hdrs)
+                    _, t = _parse_fb_html_video(r.text or "", "")
+                    if t and not _is_generic_title(t):
+                        return t
+                except Exception:
+                    continue
+        # Thử thêm plugins/video.php nếu crawler bị giới hạn
+        try:
+            plug = "https://www.facebook.com/plugins/video.php?href=" + quote(targets[0].split("?")[0], safe="") + "&show_text=1&width=560"
+            r2 = await client.get(plug, headers={"User-Agent": CHROME_UA, "Accept-Language": "vi-VN,vi;q=0.9"})
+            _, t2 = _parse_fb_html_video(r2.text or "", "")
+            if t2 and not _is_generic_title(t2):
+                return t2
+        except Exception:
+            pass
+    return ""
 
 
 async def _extract_fb_via_external_gateways(target_url: str, vid_id: str) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -1783,9 +1890,18 @@ async def _extract_fb_via_external_gateways(target_url: str, vid_id: str) -> Tup
         if not html_frag:
             return "", ""
         title = ""
-        m_t = re.search(r"<h3[^>]*>([\s\S]*?)</h3>", html_frag, re.I)
-        if m_t:
-            title = clean_title(re.sub(r"<[^>]+>", " ", m_t.group(1)), "")
+        for g_pat in (
+            r"<h3[^>]*>([\s\S]*?)</h3>",
+            r'class=["\'][^"\']*results-item-text[^"\']*["\'][^>]*>([\s\S]*?)</div>',
+            r'class=["\'][^"\']*(?:video-title|content|caption)[^"\']*["\'][^>]*>([\s\S]*?)</(?:div|p|span|h\d)>',
+            r"<p[^>]*>([\s\S]{4,260}?)</p>",
+        ):
+            m_t = re.search(g_pat, html_frag, re.I)
+            if m_t:
+                cand_gt = clean_title(re.sub(r"<[^>]+>", " ", m_t.group(1)), "")
+                if cand_gt and not _is_generic_title(cand_gt) and not any(skip in cand_gt.lower() for skip in ("download", "fdownloader", "getmyfb", "mp4", "render")):
+                    title = cand_gt
+                    break
 
         links = re.findall(r'<a[^>]+href=["\'](https?://[^"\']+)["\'][^>]*>([\s\S]*?)</a>', html_frag, re.I)
         best_u = ""
@@ -1909,10 +2025,14 @@ async def _extract_fb_via_external_gateways(target_url: str, vid_id: str) -> Tup
                         vurl = html_lib.unescape(m.group(1)).strip()
                         break
                 if vurl.startswith("http"):
+                    fdn_title = ""
+                    m_ft = re.search(r'class=["\'][^"\']*lib-header[^"\']*["\'][^>]*>([\s\S]*?)</div>', txt, re.I)
+                    if m_ft:
+                        fdn_title = clean_title(re.sub(r"<[^>]+>", " ", m_ft.group(1)), "")
                     return {
                         "ok": True,
                         "platform": "facebook",
-                        "title": f"Facebook Reel {vid_id}" if vid_id else "Facebook Video",
+                        "title": fdn_title or (f"Facebook Reel {vid_id}" if vid_id else "Facebook Video"),
                         "filename": f"fb_{vid_id or int(time.time())}.mp4",
                         "videoUrl": vurl,
                         "referer": "https://www.facebook.com/",
@@ -1953,7 +2073,9 @@ async def extract_facebook_video(raw_url: str, canonical_url: str) -> Tuple[Opti
         "Sec-Fetch-User": "?1",
     }
 
-    # Bước 1: Nếu là link share/r, share/v hoặc fb.watch chưa ra ID -> giải thêm 1 lượt với facebookexternalhit để lấy og:url thật
+    best_title = ""
+
+    # Bước 1: Nếu là link share/r, share/v hoặc fb.watch chưa ra ID -> giải thêm 1 lượt với facebookexternalhit để lấy og:url & tiêu đề thật
     if not vid_id and any(k in cur_url.lower() for k in ("/share/", "fb.watch", "fb.me")):
         try:
             async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
@@ -1961,6 +2083,9 @@ async def extract_facebook_video(raw_url: str, canonical_url: str) -> Tuple[Opti
                     cur_url,
                     headers={"User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)", "Accept-Language": "vi-VN,vi;q=0.9"},
                 )
+                _, ext_t = _parse_fb_html_video(r_ext.text or "", "")
+                if ext_t and not _is_generic_title(ext_t):
+                    best_title = ext_t
                 for cand in (str(r_ext.url or ""), r_ext.text or ""):
                     m_og = re.search(r'https?://(?:www\.|m\.)?facebook\.com/(?:reel|reels|videos?|watch)[^"\'\s<>]+', cand, re.I)
                     if m_og:
@@ -1980,9 +2105,26 @@ async def extract_facebook_video(raw_url: str, canonical_url: str) -> Tuple[Opti
         for cu in (f"https://www.facebook.com/reel/{vid_id}/", f"https://www.facebook.com/watch/?v={vid_id}"):
             if cu not in clean_candidates:
                 clean_candidates.append(cu)
+    fallback_fb_title = f"Facebook Reel {vid_id}" if vid_id else "Facebook Video"
+
+    async def _attach_fb_title(res_obj: Dict[str, Any]) -> Dict[str, Any]:
+        nonlocal best_title
+        cur_t = str(res_obj.get("title") or "").strip()
+        if cur_t and not _is_generic_title(cur_t):
+            return res_obj
+        if best_title and not _is_generic_title(best_title):
+            res_obj["title"] = best_title
+            return res_obj
+        og_t = await _fetch_fb_og_title(clean_candidates + [raw_url])
+        if og_t and not _is_generic_title(og_t):
+            best_title = og_t
+            res_obj["title"] = og_t
+            diags.append("og_title=ok")
+        elif not cur_t:
+            res_obj["title"] = fallback_fb_title
+        return res_obj
 
     # Bước 2: Quét HTML trực tiếp (trang gốc + plugins/video.php + watch) — trả về MP4 H.264 ngay trong 1-3 giây!
-    best_title = f"Facebook Reel {vid_id}" if vid_id else "Facebook Video"
     async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
         html_targets = [
             ("pg", clean_candidates[0]),
@@ -1994,14 +2136,14 @@ async def extract_facebook_video(raw_url: str, canonical_url: str) -> Tuple[Opti
         for tag, hu in html_targets:
             try:
                 r = await client.get(hu, headers=nav_headers)
-                vurl, title = _parse_fb_html_video(r.text or "", best_title)
-                if title and title != best_title:
+                vurl, title = _parse_fb_html_video(r.text or "", "")
+                if title and not _is_generic_title(title) and not best_title:
                     best_title = title
                 if vurl.startswith("http"):
                     cand_fb = {
                         "ok": True,
                         "platform": "facebook",
-                        "title": best_title,
+                        "title": best_title or fallback_fb_title,
                         "filename": f"fb_{vid_id or int(time.time())}.mp4",
                         "videoUrl": vurl,
                         "referer": "https://www.facebook.com/",
@@ -2010,8 +2152,9 @@ async def extract_facebook_video(raw_url: str, canonical_url: str) -> Tuple[Opti
                     }
                     checked_fb, pinfo_fb = await _ensure_remote_video_h264_playable(cand_fb, require_audio=True)
                     if checked_fb:
+                        checked_fb = await _attach_fb_title(checked_fb)
                         diags.append(f"{tag}=ok")
-                        print(f"[FB OK HTML] {' | '.join(diags)}", flush=True)
+                        print(f"[FB OK HTML] {' | '.join(diags)} | title={checked_fb.get('title','')[:60]}", flush=True)
                         return checked_fb, " | ".join(diags)
                     diags.append(f"{tag}=no_audio")
                 diags.append(f"{tag}={r.status_code}")
@@ -2023,8 +2166,9 @@ async def extract_facebook_video(raw_url: str, canonical_url: str) -> Tuple[Opti
     async with MERGE_SEMAPHORE:
         res_ydl, err_ydl = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, ydl_target, False, None, 15)
     if res_ydl and res_ydl.get("ok"):
+        res_ydl = await _attach_fb_title(res_ydl)
         diags.append("ydl=ok")
-        print(f"[FB OK YDL] {' | '.join(diags)}", flush=True)
+        print(f"[FB OK YDL] {' | '.join(diags)} | title={res_ydl.get('title','')[:60]}", flush=True)
         return res_ydl, " | ".join(diags)
     diags.append(f"ydl={(err_ydl or 'fail')[:45]}")
 
@@ -2033,11 +2177,9 @@ async def extract_facebook_video(raw_url: str, canonical_url: str) -> Tuple[Opti
     res_gw, gw_note = await _extract_fb_via_external_gateways(gw_url, vid_id)
     diags.append(gw_note)
     if res_gw and res_gw.get("ok"):
-        if best_title and best_title not in ("Facebook Video", f"Facebook Reel {vid_id}") and res_gw.get("title") in ("Facebook Video", f"Facebook Reel {vid_id}"):
-            res_gw["title"] = best_title
         checked_gw, _ = await _ensure_remote_video_h264_playable(res_gw, require_audio=False)
-        final_gw = checked_gw or res_gw
-        print(f"[FB OK GW] {' | '.join(diags)}", flush=True)
+        final_gw = await _attach_fb_title(checked_gw or res_gw)
+        print(f"[FB OK GW] {' | '.join(diags)} | title={final_gw.get('title','')[:60]}", flush=True)
         return final_gw, " | ".join(diags)
 
     summary = " | ".join(diags)
@@ -2101,7 +2243,7 @@ def _unpack_dean_edwards_js(packed_text: str) -> str:
     return re.sub(r"\b[0-9A-Za-z]+\b", lambda mt: lookup.get(mt.group(0), mt.group(0)), payload)
 
 
-def _walk_ig_json_for_media(obj: Any, target_sc: str, out_videos: List[Tuple[int, str]], out_titles: List[str], flags: Dict[str, bool]) -> None:
+def _walk_ig_json_for_media(obj: Any, target_sc: str, out_videos: List[Tuple[int, str]], out_titles: List[Tuple[int, str]], flags: Dict[str, bool]) -> None:
     """Đệ quy tìm video_url / video_versions / xig_polaris_media trong JSON nhúng của Instagram 2026."""
     if isinstance(obj, dict):
         # Kiểm tra xem node hiện tại có phải đúng bài viết cần lấy hay không
@@ -2127,16 +2269,18 @@ def _walk_ig_json_for_media(obj: Any, target_sc: str, out_videos: List[Tuple[int
                     sc = 180 + bonus + min(80, (w * h) // 25000)
                     out_videos.append((sc, unescape_url(item["url"])))
 
-        # 3. Tiêu đề / caption
+        # 3. Tiêu đề / caption (ưu tiên tuyệt đối caption thuộc đúng shortcode mục tiêu!)
         cap = obj.get("caption")
         if isinstance(cap, dict) and isinstance(cap.get("text"), str) and len(cap["text"].strip()) >= 2:
-            out_titles.append(cap["text"].strip())
+            out_titles.append((200 + bonus, cap["text"].strip()))
+        elif isinstance(cap, str) and len(cap.strip()) >= 2:
+            out_titles.append((190 + bonus, cap.strip()))
         emc = obj.get("edge_media_to_caption")
         if isinstance(emc, dict) and isinstance(emc.get("edges"), list) and emc["edges"]:
             try:
                 t0 = str(emc["edges"][0]["node"]["text"] or "").strip()
                 if len(t0) >= 2:
-                    out_titles.append(t0)
+                    out_titles.append((210 + bonus, t0))
             except Exception:
                 pass
 
@@ -2160,7 +2304,7 @@ def _parse_ig_html_or_json(text: str, fallback_title: str, shortcode: str = "") 
         return "", fallback_title, False
 
     out_videos: List[Tuple[int, str]] = []
-    out_titles: List[str] = []
+    out_titles: List[Tuple[int, str]] = []
     flags = {"photo_only": False}
 
     # 0. Nếu text bản thân là JSON thuần (từ GraphQL)
@@ -2199,28 +2343,28 @@ def _parse_ig_html_or_json(text: str, fallback_title: str, shortcode: str = "") 
             if cand.startswith("http") and not any(bad in low_c for bad in (".jpg", ".jpeg", ".png", ".webp", "static.cdninstagram.com/rsrc", "bytestart=", "byteend=")):
                 out_videos.append((120, cand))
 
-    # 3. Tiêu đề / caption từ meta nếu JSON chưa có
-    for tp in (
-        r'"edge_media_to_caption"\s*:\s*\{\s*"edges"\s*:\s*\[\s*\{\s*"node"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,360})"',
-        r'"caption"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,360})"',
-        r'class="Caption"[^>]*>([\s\S]{3,400}?)</div>',
-        r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
-        r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+    # 3. Tiêu đề / caption từ meta & regex dự phòng (hỗ trợ cả 2 chiều property/content)
+    for sc_t, tp in (
+        (160, r'"edge_media_to_caption"\s*:\s*\{\s*"edges"\s*:\s*\[\s*\{\s*"node"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,360})"'),
+        (155, r'"caption"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.){2,360})"'),
+        (150, r'class=["\']Caption["\'][^>]*>([\s\S]{3,400}?)</div>'),
+        (140, r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']'),
+        (140, r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:description["\']'),
+        (135, r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']'),
+        (130, r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']'),
+        (130, r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']'),
+        (120, r'<meta[^>]+name=["\']twitter:title["\'][^>]+content=["\']([^"\']+)["\']'),
     ):
         mt = re.search(tp, text, re.I)
         if mt and mt.group(1):
             raw_t = re.sub(r"<[^>]+>", " ", mt.group(1))
-            if "\\u" in raw_t or "\\n" in raw_t:
-                try:
-                    raw_t = json.loads('"' + raw_t.replace('"', '\\"') + '"')
-                except Exception:
-                    pass
-            out_titles.append(raw_t)
+            out_titles.append((sc_t, raw_t))
 
+    out_titles.sort(key=lambda x: x[0], reverse=True)
     best_title = fallback_title
-    for cand_t in out_titles:
+    for _, cand_t in out_titles:
         ct = clean_title(cand_t, "")
-        if ct and ct.lower() not in {"instagram", "log in", "login • instagram", "instagram photo or video"}:
+        if ct and not _is_generic_title(ct):
             best_title = ct
             break
 
@@ -2548,22 +2692,49 @@ async def extract_instagram_video(raw_url: str, canonical_url: str) -> Tuple[Opt
     if is_photo_only:
         return None, " | ".join(diags), True
 
+    async def _attach_ig_title(res_obj: Dict[str, Any]) -> Dict[str, Any]:
+        nonlocal best_title
+        cur_t = str(res_obj.get("title") or "").strip()
+        if cur_t and not _is_generic_title(cur_t):
+            return res_obj
+        if best_title and not _is_generic_title(best_title):
+            res_obj["title"] = best_title
+            return res_obj
+        # Thử lấy tiêu đề thật qua Crawler UA / gương nhúng (chỉ chạy khi chưa có tiêu đề)
+        og_targets = [clean_ig_url]
+        if shortcode:
+            og_targets += [f"https://www.instagramez.com/reel/{shortcode}/", f"https://vxinstagram.com/reel/{shortcode}/"]
+        async with httpx.AsyncClient(follow_redirects=True, timeout=6.5) as c_og:
+            for ou in og_targets:
+                ua_pick = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)" if "instagram.com" in ou else "TelegramBot (like TwitterBot)"
+                try:
+                    ro = await c_og.get(ou, headers={"User-Agent": ua_pick, "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8"})
+                    _, ot, _ = _parse_ig_html_or_json(ro.text or "", "", shortcode)
+                    if ot and not _is_generic_title(ot):
+                        best_title = ot
+                        res_obj["title"] = ot
+                        diags.append("ig_og_title=ok")
+                        return res_obj
+                except Exception:
+                    continue
+        return res_obj
+
     # Bước 3: Chạy SONG SONG 7 cổng ngoài IP Render (có giải mã Dean Edwards JS Packer + gương 2026)
     res_gw, gw_note = await _extract_ig_via_external_gateways(clean_ig_url, shortcode)
     diags.append(gw_note)
     if res_gw and res_gw.get("ok"):
-        if best_title and not best_title.startswith("instagram_"):
-            res_gw["title"] = best_title
         checked_gw, _ = await _ensure_remote_video_h264_playable(res_gw, require_audio=False)
-        print(f"[IG OK GW] {' | '.join(diags)}", flush=True)
-        return (checked_gw or res_gw), " | ".join(diags), False
+        final_ig = await _attach_ig_title(checked_gw or res_gw)
+        print(f"[IG OK GW] {' | '.join(diags)} | title={final_ig.get('title','')[:60]}", flush=True)
+        return final_ig, " | ".join(diags), False
 
     # Bước 4: Dự phòng cuối qua yt-dlp (tự chuẩn hóa H.264/AAC)
     async with MERGE_SEMAPHORE:
         res_ydl, err_ydl = await asyncio.to_thread(_run_ytdlp_fast_or_merge_sync, clean_ig_url, False, None, 14)
     if res_ydl and res_ydl.get("ok"):
+        res_ydl = await _attach_ig_title(res_ydl)
         diags.append("ydl=ok")
-        print(f"[IG OK YDL] {' | '.join(diags)}", flush=True)
+        print(f"[IG OK YDL] {' | '.join(diags)} | title={res_ydl.get('title','')[:60]}", flush=True)
         return res_ydl, " | ".join(diags), False
     diags.append(f"ydl={(err_ydl or 'fail')[:45]}")
 
@@ -2662,6 +2833,18 @@ def _pick_best_progressive(info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return max(candidates, key=rank)
 
 
+def _pick_ytdlp_title(info: Dict[str, Any], plat: str, vid_id: str) -> str:
+    """Ưu tiên lấy tiêu đề/mô tả thật từ yt-dlp, tránh rơi vào tiêu đề rỗng hoặc 'Video by ...' trên Reels."""
+    fallback = f"{plat}_{vid_id}"
+    for key in ("description", "fulltitle", "title"):
+        val = info.get(key)
+        if isinstance(val, str) and len(val.strip()) >= 2:
+            ct = clean_title(val, "")
+            if ct and not _is_generic_title(ct):
+                return ct
+    return fallback
+
+
 def _download_and_merge_mp4_sync(url: str, extra_opts: Optional[Dict[str, Any]] = None, sock_timeout: int = 20) -> Tuple[Optional[Dict[str, Any]], str]:
     cleanup_old_tmp_files(600)
     plat = detect_platform(url)
@@ -2732,8 +2915,7 @@ def _download_and_merge_mp4_sync(url: str, extra_opts: Optional[Dict[str, Any]] 
         final_mp4 = _ensure_mobile_compatible_mp4(final_mp4)
 
         vid_id = str(info.get("id") or int(time.time()))
-        raw_title = info.get("title") or info.get("description") or f"{plat}_{vid_id}"
-        title = clean_title(raw_title, f"{plat}_{vid_id}")
+        title = _pick_ytdlp_title(info, plat, vid_id)
         file_key = os.path.basename(final_mp4)
 
         return {
@@ -2785,11 +2967,10 @@ def _run_ytdlp_fast_or_merge_sync(url: str, force_merge: bool = False, extra_opt
                     if best_prog and best_prog.get("url"):
                         req_headers = best_prog.get("http_headers") or info.get("http_headers") or {}
                         vid_id = str(info.get("id") or int(time.time()))
-                        raw_title = info.get("title") or info.get("description") or f"{plat}_{vid_id}"
                         return {
                             "ok": True,
                             "platform": plat,
-                            "title": clean_title(raw_title, f"{plat}_{vid_id}"),
+                            "title": _pick_ytdlp_title(info, plat, vid_id),
                             "filename": f"{plat}_{vid_id}.mp4",
                             "videoUrl": best_prog["url"],
                             "referer": req_headers.get("Referer") or "",
@@ -2811,7 +2992,7 @@ async def health():
     return {
         "ok": True,
         "service": "2kreup-dl-server",
-        "version": "1.7.6",
+        "version": "1.7.7",
         "supported": ["shopee", "douyin", "tiktok", "facebook", "instagram"],
         "ytdlp_version": getattr(getattr(yt_dlp, "version", None), "__version__", "?"),
         "dy_custom_cookie": bool(os.environ.get("DY_COOKIES_B64", "").strip()),
